@@ -118,7 +118,8 @@ fn (mut app App) draw() {
 	}
 	ctx.reset()
 	// build visible lines
-	ms := app.cmd_matches()
+	cands := app.completion_list()
+	ms := filter_completions(cands, app.input)
 	// @mention popup shares the same floating box; slash wins when active
 	mm, _, _ := app.mention_matches()
 	mut pop_ids := ms.clone()
@@ -519,8 +520,10 @@ fn (mut app App) draw() {
 				} else {
 					''
 				}
+			} else if mi >= 0 && mi < cands.len {
+				cands[mi].name + '  ' + cands[mi].desc
 			} else {
-				cmd_list[mi].name + '  ' + cmd_list[mi].desc
+				''
 			}
 			rs := row.runes()
 			cell := if rs.len > iw { rs[..iw].string() } else { row + ' '.repeat(iw - rs.len) }

@@ -239,16 +239,12 @@ fn (mut app App) run_command(cmd string) {
 			}
 		}
 		'/model' {
-			mut items := [app.cfg.model]
-			for m in known_models {
-				if m != app.cfg.model {
-					items << m
-				}
-			}
+			items := model_candidates(app.cfg)
 			app.model_items = items
+			current := app.cfg.provider_display()
 			mut lines := []string{}
 			for m in items {
-				if m == app.cfg.model {
+				if m == current {
 					lines << '● ${m} (current)'
 				} else {
 					lines << '○ ${m}'
@@ -344,22 +340,62 @@ fn (mut app App) run_perms_args(args []string) {
 	app.status = perms_usage
 }
 
-// Only active for a partial '/cmd' token (no space, not an exact hit).
-// Single-line only: multiline input never shows the popup.
-// Aliases never list themselves: typing one matches its target.
-fn (app &App) cmd_matches() []int {
-	if !app.input.starts_with('/') || app.input.contains(' ') || app.input.contains('\n') {
+// completion_candidates merges the builtin slash-commands with user custom
+// commands (agents/*.md + commands/*.md) into one popup list. Custom entries
+// render as `/name` with a `custom (<source>)` hint. Builtins win on name
+// clash (run_command matches them first), so colliding customs are skipped,
+// as are customs colliding with an alias key (also shadowed). Pure: pass
+// agent.load_custom_commands() from the app; tests inject fakes.
+pub fn completion_candidates(custom []agent.CustomCommand) []CmdInfo {
+	mut out := cmd_list.clone()
+	mut have := map[string]bool{}
+	for c in cmd_list {
+		have[c.name] = true
+	}
+	for alias in cmd_aliases.keys() {
+		have[alias] = true
+	}
+	mut extra := []CmdInfo{}
+	for cc in custom {
+		name := '/' + cc.name.trim_space().to_lower()
+		if name == '/' || name in have {
+			continue
+		}
+		have[name] = true
+		extra << CmdInfo{name, 'custom (${cc.source})'}
+	}
+	extra.sort(a.name < b.name)
+	// builtin cmd_list is already ascending: merge the sorted extras in.
+	for e in extra {
+		mut at := out.len
+		for i, c in out {
+			if e.name < c.name {
+				at = i
+				break
+			}
+		}
+		out.insert(at, e)
+	}
+	return out
+}
+
+// filter_completions returns indices into cands matching a partial '/cmd'
+// token (no space, not an exact hit). Single-line only: multiline input
+// never shows the popup. Aliases never list themselves: typing one matches
+// its target. Pure in (cands, prefix); cmd_matches wires app state to it.
+pub fn filter_completions(cands []CmdInfo, prefix string) []int {
+	if !prefix.starts_with('/') || prefix.contains(' ') || prefix.contains('\n') {
 		return []
 	}
 	mut out := []int{}
-	for i, c in cmd_list {
-		if c.name.starts_with(app.input) && c.name != app.input {
+	for i, c in cands {
+		if c.name.starts_with(prefix) && c.name != prefix {
 			out << i
 		}
 	}
 	for alias, target in cmd_aliases {
-		if alias.starts_with(app.input) && target != app.input {
-			for i, c in cmd_list {
+		if alias.starts_with(prefix) && target != prefix {
+			for i, c in cands {
 				if c.name == target && i !in out {
 					out << i
 				}
@@ -367,6 +403,19 @@ fn (app &App) cmd_matches() []int {
 		}
 	}
 	return out
+}
+
+// completion_list is the live popup source: builtins plus whatever custom
+// commands exist on disk right now. Loading is cheap (a few small markdown
+// files, only while a '/' token is being typed) and keeps the popup fresh
+// without cache invalidation.
+fn (app &App) completion_list() []CmdInfo {
+	return completion_candidates(agent.load_custom_commands())
+}
+
+// Only active for a partial '/cmd' token (see filter_completions).
+fn (app &App) cmd_matches() []int {
+	return filter_completions(app.completion_list(), app.input)
 }
 
 // open_modal shows a centered dialog; close with esc/enter/q.
@@ -394,13 +443,20 @@ fn (mut app App) apply_modal() {
 			idx = app.model_items.len - 1
 		}
 		m := app.model_items[idx]
-		if m != app.cfg.model {
-			app.cfg.model = m
-			app.ag.cfg.model = m
-			app.ag.client.model = m
+		// `provider:model` picks the provider and overrides its model; a
+		// bare model keeps the current endpoint (see apply_model_ref).
+		mut new_cfg := app.cfg
+		new_cfg.apply_model_ref(m)
+		if new_cfg.model != app.cfg.model || new_cfg.provider != app.cfg.provider {
+			app.cfg = new_cfg
+			app.ag.cfg = new_cfg
+			app.ag.client.base_url = new_cfg.effective_base_url()
+			app.ag.client.api_key = new_cfg.effective_api_key()
+			app.ag.client.model = new_cfg.model
+			app.ag.client.api = new_cfg.effective_api()
 			app.save_current()
 		}
-		app.status = 'model: ${m}'
+		app.status = 'model: ${new_cfg.provider_display()}'
 		app.follow = true
 		app.has_modal = false
 		return
@@ -525,15 +581,63 @@ fn (mut app App) delete_marked_session() {
 	}
 }
 
-// accept_completion replaces the input with the selected match.
+// accept_completion replaces the input with the selected match, whether
+// builtin or custom (indices refer to completion_list(), same as cmd_matches).
 fn (mut app App) accept_completion(ms []int) {
 	if ms.len == 0 {
 		return
 	}
+	cands := app.completion_list()
 	idx := if app.comp_sel < ms.len { app.comp_sel } else { 0 }
-	app.input = cmd_list[ms[idx]].name
+	at := ms[idx]
+	if at < 0 || at >= cands.len {
+		return
+	}
+	app.input = cands[at].name
 	app.cursor = app.input.len
 	app.comp_sel = 0
+}
+
+// model_candidates lists /model picker rows: the current selection
+// (`provider:model` display, first/active) followed by one `provider:model`
+// row per configured provider, then the builtin fallback models. Pure in
+// cfg (known_models are the legacy fallback); apply via apply_model_ref.
+pub fn model_candidates(cfg config.Config) []string {
+	mut out := []string{}
+	mut seen := map[string]bool{}
+	first := cfg.provider_display()
+	if first != '' {
+		out << first
+		seen[first] = true
+	}
+	for p in cfg.providers {
+		pname := p.name.trim_space()
+		if pname == '' {
+			continue
+		}
+		pm := if p.name == cfg.provider {
+			cfg.model
+		} else if p.model.trim_space() != '' {
+			p.model.trim_space()
+		} else {
+			cfg.model
+		}
+		if pm == '' {
+			continue
+		}
+		cand := '${pname}:${pm}'
+		if cand !in seen {
+			out << cand
+			seen[cand] = true
+		}
+	}
+	for m in known_models {
+		if m !in seen {
+			out << m
+			seen[m] = true
+		}
+	}
+	return out
 }
 
 // mention_matches returns ranked candidate indices for the active
