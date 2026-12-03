@@ -20,6 +20,8 @@ pub mut:
 	base_url string = 'https://api.openai.com/v1'
 	api_key  string
 	model    string = 'gpt-4o-mini'
+	// default primary agent id: 'build' | 'plan'
+	agent    string = 'build'
 	// api wire: 'chat' | 'responses' | 'auto' (try responses, fall back to chat)
 	api       string = 'chat'
 	max_steps int    = 25
@@ -91,6 +93,12 @@ pub fn load() Config {
 		c.model = v
 	} else if v := os.getenv_opt('OPENAI_MODEL') {
 		c.model = v
+	}
+	if v := os.getenv_opt('VCODE_AGENT') {
+		c.agent = v.to_lower()
+	}
+	if c.agent != 'plan' && c.agent != 'build' {
+		c.agent = 'build'
 	}
 	if v := os.getenv_opt('VCODE_API') {
 		c.api = v.to_lower()

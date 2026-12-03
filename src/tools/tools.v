@@ -27,7 +27,14 @@ pub fn decide(policy string) Decision {
 
 // definitions returns the tool schemas sent to the model.
 pub fn definitions() []llm.ToolDef {
-	return [
+	return definitions_for(false, [])
+}
+
+// definitions_for builds schemas for an agent run. allowed lists the file/shell
+// tools the agent may use (empty = all); include_subagent adds the `subagent`
+// tool for primaries to delegate to explore/general.
+pub fn definitions_for(include_subagent bool, allowed []string) []llm.ToolDef {
+	base := [
 		llm.ToolDef{
 			name:        'read'
 			description: 'Read a file. Optional offset/limit paginate long files. Output is capped.'
@@ -64,6 +71,31 @@ pub fn definitions() []llm.ToolDef {
 			parameters:  '{"type":"object","properties":{"path":{"type":"string"}},"required":[]}'
 		},
 	]
+	mut out := []llm.ToolDef{}
+	for t in base {
+		if allowed.len == 0 || t.name in allowed {
+			out << t
+		}
+	}
+	if include_subagent {
+		out << llm.ToolDef{
+			name:        'subagent'
+			description: 'Delegate to a subagent (explore: read-only search; general: multi-step work). Runs to completion and returns its summary. Subagents cannot launch further subagents.'
+			parameters:  '{"type":"object","properties":{"agent":{"type":"string","description":"Subagent id: explore or general"},"prompt":{"type":"string","description":"Task for the subagent"}},"required":["agent","prompt"]}'
+		}
+	}
+	return out
+}
+
+// allows reports whether a file/shell tool is visible to an allow-listed agent.
+pub fn allows(allowed []string, name string) bool {
+	if name == 'subagent' {
+		return false
+	}
+	if allowed.len == 0 {
+		return true
+	}
+	return name in allowed
 }
 
 const max_output = 12000

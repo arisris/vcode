@@ -49,12 +49,13 @@ struct CmdInfo {
 }
 
 const cmd_list = [
-	CmdInfo{'/help', 'show help'},
+	CmdInfo{'/agent', 'select agent (plan/build)'},
 	CmdInfo{'/clear', 'clear transcript'},
-	CmdInfo{'/model', 'select model'},
-	CmdInfo{'/sessions', 'list sessions'},
-	CmdInfo{'/new', 'new session'},
 	CmdInfo{'/exit', 'quit'},
+	CmdInfo{'/help', 'show help'},
+	CmdInfo{'/model', 'select model'},
+	CmdInfo{'/new', 'new session'},
+	CmdInfo{'/sessions', 'list sessions'},
 ]
 
 // aliases resolve to a main command; they never appear in the popup
@@ -86,17 +87,27 @@ pub mut:
 	tag        string
 }
 
-// Session is one tab: its own transcript, agent history, model and view.
+// Session is one tab: its own transcript, agent history, model, agent and view.
+// Each session runs independently: busy/streaming/pending live here so tabs
+// work in parallel; App mirrors the active session for rendering/input.
 struct Session {
 pub mut:
-	id         string
-	title      string
-	untitled   bool = true
-	transcript []Block
-	history    []llm.Message
-	model      string
-	view_top   int
-	follow     bool = true
+	id          string
+	title       string
+	untitled    bool = true
+	transcript  []Block
+	history     []llm.Message
+	model       string
+	agent       string = 'build'
+	view_top    int
+	follow      bool = true
+	busy        bool
+	streaming   string
+	status      string = 'ready'
+	pending     Pending
+	has_pending bool
+	open_tool   int = -1
+	open_call   string
 }
 
 // TabHit is a clickable header region (0-based coords, same as text()).
@@ -139,27 +150,29 @@ mut:
 	has_modal   bool
 	// model picker items (parallel to modal.lines when tag == 'model')
 	model_items []string
+	// agent picker items (parallel to modal.lines when tag == 'agent')
+	agent_items []string
 	// sessions (tabs); active is the visible one
-	sessions  []Session
-	active    int
-	next_sid  int = 2
-	tab_hits  []TabHit
+	sessions []Session
+	active   int
+	next_sid int = 2
+	tab_hits []TabHit
 	// transcript text selection (mouse drag; right-click copies)
-	sel_active       bool
-	sel_arow         int
-	sel_acol         int
-	sel_brow         int
-	sel_bcol         int
+	sel_active bool
+	sel_arow   int
+	sel_acol   int
+	sel_brow   int
+	sel_bcol   int
 	// input text selection (mouse drag on the input box, rune indices)
-	isel_active bool
-	isel_a      int
-	isel_b      int
-	input_y     int // 0-based first input row (compat; equals input_y0)
-	input_x0    int // 0-based col where input runes start
-	input_y0    int // 0-based top visible input row
-	input_rows  int // visible input rows drawn
+	isel_active  bool
+	isel_a       int
+	isel_b       int
+	input_y      int // 0-based first input row (compat; equals input_y0)
+	input_x0     int // 0-based col where input runes start
+	input_y0     int // 0-based top visible input row
+	input_rows   int // visible input rows drawn
 	input_scroll int // first visible visual row (for >max_input_vis)
-	git_branch  string
+	git_branch   string
 	// last drawn transcript rows + view (for selection mapping)
 	drawn     []string
 	tview_h   int
@@ -192,7 +205,7 @@ pub fn run(cfg config.Config) ! {
 		git_branch: git_branch()
 	}
 	app.ag = agent.new_agent(cfg, evch, replych)
-	app.sessions = [Session{ id: 's1', title: 'main', model: cfg.model }]
+	app.sessions = [Session{ id: 's1', title: 'main', model: cfg.model, agent: cfg.agent, status: 'ready' }]
 	app.ctx = ui.init(
 		user_data:      app
 		frame_fn:       frame
@@ -232,9 +245,16 @@ fn (mut app App) quit() {
 // --- events from the agent thread (applied on the UI thread) ---
 
 fn (mut app App) apply(ev agent.UiEvent) {
+	// route background-session events to their session; live App mirrors active
+	idx := app.sess_idx(ev.sid)
+	if idx >= 0 && idx != app.active {
+		app.apply_to_session(idx, ev)
+		return
+	}
 	match ev.kind {
 		'text_delta' {
 			app.streaming += ev.text
+			app.sessions[app.active].streaming = app.streaming
 			app.follow = true
 		}
 		'tool_announce' {
@@ -247,11 +267,13 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.open_tool = app.transcript.len - 1
 			app.open_call = ev.call_id
 			app.follow = true
+			app.sync_live_to_active()
 		}
 		'tool_args' {
 			if app.open_tool >= 0 && app.open_tool < app.transcript.len
 				&& app.open_call == ev.call_id {
 				app.transcript[app.open_tool].head = '${ev.tool}(${ev.text})'
+				app.sync_live_to_active()
 			}
 		}
 		'tool_result' {
@@ -263,13 +285,16 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.open_tool = -1
 			app.open_call = ''
 			app.follow = true
+			app.sync_live_to_active()
 		}
 		'approval_request' {
 			app.pending = Pending{ tool: ev.tool, detail: ev.detail, call_id: ev.call_id }
 			app.has_pending = true
+			app.sync_live_to_active()
 		}
 		'status' {
 			app.status = ev.text
+			app.sessions[app.active].status = ev.text
 		}
 		'turn_done' {
 			// streaming already holds the full text; just commit it.
@@ -278,6 +303,7 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.busy = false
 			app.status = 'ready'
 			app.follow = true
+			app.sync_live_to_active()
 		}
 		'turn_error' {
 			app.flush_stream()
@@ -285,9 +311,97 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.busy = false
 			app.status = 'error'
 			app.follow = true
+			app.sync_live_to_active()
 		}
 		else {}
 	}
+}
+
+// apply_to_session folds a worker event into a background session. Text and
+// tool blocks accumulate there; an approval pulls the user to that tab.
+fn (mut app App) apply_to_session(idx int, ev agent.UiEvent) {
+	mut s := &app.sessions[idx]
+	match ev.kind {
+		'text_delta' {
+			s.streaming += ev.text
+			s.follow = true
+		}
+		'tool_announce' {
+			if s.streaming != '' {
+				s.transcript << Block{ kind: 'assistant', body: s.streaming }
+				s.streaming = ''
+			}
+			s.transcript << Block{ kind: 'tool', head: '${ev.tool}(…)', body: 'running...' }
+			s.open_tool = s.transcript.len - 1
+			s.open_call = ev.call_id
+			s.follow = true
+		}
+		'tool_args' {
+			if s.open_tool >= 0 && s.open_tool < s.transcript.len && s.open_call == ev.call_id {
+				s.transcript[s.open_tool].head = '${ev.tool}(${ev.text})'
+			}
+		}
+		'tool_result' {
+			if s.open_tool >= 0 && s.open_tool < s.transcript.len {
+				s.transcript[s.open_tool].body = '${ev.detail}: ${ev.text}'
+			} else {
+				s.transcript << Block{ kind: 'tool', head: ev.tool, body: ev.text }
+			}
+			s.open_tool = -1
+			s.open_call = ''
+			s.follow = true
+		}
+		'approval_request' {
+			s.pending = Pending{ tool: ev.tool, detail: ev.detail, call_id: ev.call_id }
+			s.has_pending = true
+			// pull the user to the tab that needs a decision
+			app.save_current()
+			app.active = idx
+			app.load_active()
+			app.toast('Approval needed in tab ${idx + 1}')
+		}
+		'status' {
+			s.status = ev.text
+		}
+		'turn_done' {
+			if s.streaming != '' {
+				s.transcript << Block{ kind: 'assistant', body: s.streaming }
+				s.streaming = ''
+			}
+			s.history = ev.history
+			s.busy = false
+			s.status = 'ready'
+			s.follow = true
+		}
+		'turn_error' {
+			if s.streaming != '' {
+				s.transcript << Block{ kind: 'assistant', body: s.streaming }
+				s.streaming = ''
+			}
+			s.transcript << Block{ kind: 'error', body: ev.text }
+			s.busy = false
+			s.status = 'error'
+			s.follow = true
+		}
+		else {}
+	}
+}
+
+// sync_live_to_active mirrors live render state back into the active session.
+fn (mut app App) sync_live_to_active() {
+	if app.active < 0 || app.active >= app.sessions.len {
+		return
+	}
+	app.sessions[app.active].transcript = app.transcript.clone()
+	app.sessions[app.active].history = app.ag.history.clone()
+	app.sessions[app.active].streaming = app.streaming
+	app.sessions[app.active].status = app.status
+	app.sessions[app.active].pending = app.pending
+	app.sessions[app.active].has_pending = app.has_pending
+	app.sessions[app.active].open_tool = app.open_tool
+	app.sessions[app.active].open_call = app.open_call
+	app.sessions[app.active].follow = app.follow
+	app.sessions[app.active].agent = app.ag.agent_id
 }
 
 fn (mut app App) flush_stream() {
@@ -379,8 +493,12 @@ fn (mut app App) submit() {
 		app.run_command(text)
 		return
 	}
+	if app.any_pending() {
+		app.status = 'resolve the pending approval first (y/a/n)'
+		return
+	}
 	if app.busy {
-		app.status = 'busy — wait for the turn to finish'
+		app.status = 'busy — this tab is already running'
 		return
 	}
 	app.input = ''
@@ -398,7 +516,13 @@ fn (mut app App) submit() {
 	app.busy = true
 	app.status = 'thinking...'
 	app.follow = true
-	mut wag := app.ag
+	app.sync_live_to_active()
+	// each turn owns its Agent copy seeded from this session (parallel-safe:
+	// workers never share mutable agent state, only the event/reply channels)
+	mut wag := agent.new_agent_for(app.cfg, app.evch, app.replych, app.ag.agent_id,
+		app.sessions[app.active].id, 0)
+	wag.history = app.ag.history.clone()
+	wag.allow_always = app.ag.allow_always.clone()
 	spawn worker(wag, text)
 }
 
@@ -409,19 +533,25 @@ fn (mut app App) run_command(cmd string) {
 			app.quit()
 		}
 		'/clear' {
-			app.transcript = []Block{}
-			app.streaming = ''
-			app.ag.history = []llm.Message{}
-			app.status = 'cleared'
+			if app.busy || app.has_pending {
+				app.status = 'tab is busy — wait for the turn to finish'
+			} else {
+				app.transcript = []Block{}
+				app.streaming = ''
+				app.ag.history = []llm.Message{}
+				app.status = 'cleared'
+				app.sync_live_to_active()
+			}
 		}
 		'/help' {
 			app.open_modal('help — commands', [
-				'/help       show this help',
+				'/agent      select agent (plan/build)',
 				'/clear      clear transcript + history',
-				'/model      select model',
-				'/sessions   list sessions (enter switch · ctrl+d delete)',
-				'/new        new session tab',
 				'/exit       quit (also /q, /quit)',
+				'/help       show this help',
+				'/model      select model',
+				'/new        new session tab (parallel agents)',
+				'/sessions   list sessions (enter switch · ctrl+d delete)',
 				'@/path       mention file (autocomplete · tab completes)',
 				'',
 				'keys',
@@ -444,13 +574,29 @@ fn (mut app App) run_command(cmd string) {
 			app.modal.sel = app.active
 		}
 		'/new' {
-			if app.busy || app.has_pending {
-				app.status = 'busy — wait for the turn to finish'
+			if app.has_pending {
+				app.status = 'answer the pending approval first (y/a/n)'
 			} else {
 				app.save_current()
 				app.active = app.new_session()
 				app.load_active()
 			}
+		}
+		'/agent' {
+			items := agent.primary_agents()
+			app.agent_items = items.map(it.id)
+			mut lines := []string{}
+			for a in items {
+				if a.id == app.ag.agent_id {
+					lines << '● ${a.id} (current) — ${a.description}'
+				} else {
+					lines << '○ ${a.id} — ${a.description}'
+				}
+			}
+			app.open_modal('agent — select', lines)
+			app.modal.selectable = true
+			app.modal.tag = 'agent'
+			app.modal.sel = 0
 		}
 		'/model' {
 			mut items := [app.cfg.model]
@@ -524,8 +670,16 @@ fn (mut app App) save_current() {
 	app.sessions[app.active].transcript = app.transcript.clone()
 	app.sessions[app.active].history = app.ag.history.clone()
 	app.sessions[app.active].model = app.cfg.model
+	app.sessions[app.active].agent = app.ag.agent_id
 	app.sessions[app.active].view_top = app.view_top
 	app.sessions[app.active].follow = app.follow
+	app.sessions[app.active].busy = app.busy
+	app.sessions[app.active].streaming = app.streaming
+	app.sessions[app.active].status = app.status
+	app.sessions[app.active].pending = app.pending
+	app.sessions[app.active].has_pending = app.has_pending
+	app.sessions[app.active].open_tool = app.open_tool
+	app.sessions[app.active].open_call = app.open_call
 }
 
 // load_active restores live state from the active session.
@@ -537,16 +691,47 @@ fn (mut app App) load_active() {
 	s := app.sessions[app.active]
 	app.transcript = s.transcript.clone()
 	app.ag.history = s.history.clone()
+	app.ag.agent_id = s.agent
 	app.cfg.model = s.model
 	app.ag.cfg.model = s.model
 	app.ag.client.model = s.model
 	app.view_top = s.view_top
 	app.follow = s.follow
-	app.streaming = ''
-	app.status = 'ready'
+	app.busy = s.busy
+	app.streaming = s.streaming
+	app.status = s.status
+	app.pending = s.pending
+	app.has_pending = s.has_pending
+	app.open_tool = s.open_tool
+	app.open_call = s.open_call
 }
 
-// switch_tab moves to sessions[i]; false when refused.
+// sess_idx finds a session by id, or -1.
+fn (app &App) sess_idx(sid string) int {
+	if sid == '' {
+		return app.active
+	}
+	for i, s in app.sessions {
+		if s.id == sid {
+			return i
+		}
+	}
+	return -1
+}
+
+// any_pending reports whether any session waits for approval.
+fn (app &App) any_pending() bool {
+	for s in app.sessions {
+		if s.has_pending {
+			return true
+		}
+	}
+	return app.has_pending
+}
+
+// switch_tab moves to sessions[i]. Always allowed except while the active tab
+// waits for approval (that decision must be answered first). Busy tabs keep
+// running in the background.
 fn (mut app App) switch_tab(i int) bool {
 	if i == app.active {
 		return true
@@ -554,8 +739,8 @@ fn (mut app App) switch_tab(i int) bool {
 	if i < 0 || i >= app.sessions.len {
 		return false
 	}
-	if app.busy || app.has_pending {
-		app.status = 'busy — wait for the turn to finish'
+	if app.has_pending {
+		app.status = 'answer the pending approval first (y/a/n)'
 		return false
 	}
 	app.save_current()
@@ -568,21 +753,22 @@ fn (mut app App) new_session() int {
 	id := 's${app.next_sid}'
 	app.next_sid++
 	n := app.sessions.len + 1
-	app.sessions << Session{ id: id, title: 'session ${n}', model: app.cfg.model }
+	app.sessions << Session{ id: id, title: 'session ${n}', model: app.cfg.model, agent: app.ag.agent_id, status: 'ready' }
 	return app.sessions.len - 1
 }
 
 // close_tab_at deletes sessions[i]; the list never becomes empty.
+// A busy or approval-waiting tab cannot be closed (its worker is live).
 fn (mut app App) close_tab_at(i int) {
 	if app.sessions.len == 0 || i < 0 || i >= app.sessions.len {
 		return
 	}
-	if app.busy || app.has_pending {
-		app.status = 'busy — wait for the turn to finish'
+	if app.sessions[i].busy || app.sessions[i].has_pending {
+		app.status = 'tab is busy — wait for the turn to finish'
 		return
 	}
 	if app.sessions.len == 1 {
-		app.sessions[0] = Session{ id: 's${app.next_sid}', title: 'session 1', model: app.cfg.model }
+		app.sessions[0] = Session{ id: 's${app.next_sid}', title: 'session 1', model: app.cfg.model, agent: app.ag.agent_id, status: 'ready' }
 		app.next_sid++
 		app.active = 0
 	} else {
@@ -608,12 +794,14 @@ fn (app &App) session_lines() []string {
 	mut out := []string{}
 	for i, s in app.sessions {
 		mark := if i == app.active { '●' } else { '○' }
-		out << '${mark} ${i + 1} ${s.title} (${s.history.len} msgs)'
+		busy := if s.busy { ' …running' } else { '' }
+		pend := if s.has_pending { ' [approval]' } else { '' }
+		out << '${mark} ${i + 1} ${s.title} [${s.agent}] (${s.history.len} msgs)${busy}${pend}'
 	}
 	return out
 }
 
-// apply_modal confirms a selectable modal (model/sessions pickers).
+// apply_modal confirms a selectable modal (model/agent/sessions pickers).
 fn (mut app App) apply_modal() {
 	if !app.modal.selectable {
 		app.has_modal = false
@@ -635,6 +823,29 @@ fn (mut app App) apply_modal() {
 			app.save_current()
 		}
 		app.status = 'model: ${m}'
+		app.follow = true
+		app.has_modal = false
+		return
+	}
+	if app.modal.tag == 'agent' && app.agent_items.len > 0 {
+		mut idx := app.modal.sel
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= app.agent_items.len {
+			idx = app.agent_items.len - 1
+		}
+		a := app.agent_items[idx]
+		if a != app.ag.agent_id {
+			if app.busy || app.has_pending {
+				app.status = 'tab is busy — wait for the turn to finish'
+				return
+			}
+			app.ag.agent_id = a
+			app.cfg.agent = a
+			app.save_current()
+		}
+		app.status = 'agent: ${a}'
 		app.follow = true
 		app.has_modal = false
 		return
@@ -730,6 +941,7 @@ fn (mut app App) reply(decision string) {
 		app.ag.allow_always[app.pending.tool] = true
 	}
 	app.status = 'running ${app.pending.tool}...'
+	app.sync_live_to_active()
 }
 
 // extract_selection returns the rune-wise text span [a..b] joined by newline.
@@ -874,6 +1086,7 @@ fn toast_layout(w int, msglen int) (int, int, int) {
 	}
 	return tx0, mw, tlen
 }
+
 // toast shows a top-right notification for ~2.5s (30fps frames).
 fn (mut app App) toast(msg string) {
 	app.toast_msg = msg
@@ -1015,10 +1228,15 @@ fn (mut app App) handle_click(x int, y int) {
 
 // toggle_tool_at flips the expanded state of the tool block whose head
 // covers drawn line idx. Returns false when idx hits no tool head.
+// Anchors the viewport (follow=false) so the head stays on its screen row
+// and the body pushes content downward; without this, draw() re-pins to
+// the bottom and the clicked head jumps upward.
 fn (mut app App) toggle_tool_at(idx int) bool {
 	for h in app.tool_heads {
 		if idx >= h.first && idx < h.last && h.blk >= 0 && h.blk < app.transcript.len {
 			app.transcript[h.blk].open = !app.transcript[h.blk].open
+			app.follow = false
+			app.sync_live_to_active()
 			return true
 		}
 	}
@@ -1630,8 +1848,16 @@ fn (mut app App) draw() {
 	mut x := 1
 	for i, s in app.sessions {
 		tr := s.title.runes()
-		tshow := if tr.len > 14 { tr[..14].string() + '…' } else { s.title }
-		body := ' ${i + 1}:${tshow} '
+		tshow := if tr.len > 12 { tr[..12].string() + '…' } else { s.title }
+		// busy tabs show a spinner-ish dot; pending approval shows '?'
+		flag := if s.has_pending {
+			'?'
+		} else if s.busy {
+			'●'
+		} else {
+			''
+		}
+		body := ' ${i + 1}:${tshow}${flag} '
 		blen := body.runes().len
 		if x + blen + 1 > rx - 2 {
 			ctx.set_color(c_dim)
@@ -1837,7 +2063,11 @@ fn (mut app App) draw() {
 		for i in 0 .. pop_n {
 			mi := pop_ids[pop_off + i]
 			row := if pop_is_mention {
-				'@' + app.mention_files[mi].path + if app.mention_files[mi].is_dir { '/' } else { '' }
+				'@' + app.mention_files[mi].path + if app.mention_files[mi].is_dir {
+					'/'
+				} else {
+					''
+				}
 			} else {
 				cmd_list[mi].name + '  ' + cmd_list[mi].desc
 			}
@@ -1963,10 +2193,11 @@ fn (mut app App) draw() {
 	// agent row: active agent name + model
 	ctx.bold()
 	ctx.set_color(c_head)
-	app.text(3, arow, 'vcode')
+	app.text(3, arow, app.ag.agent_id)
 	ctx.reset()
 	ctx.set_color(c_dim)
-	app.text(8, arow, '  ${app.cfg.model} · ${app.cfg.api}')
+	arow_info := '  ${app.cfg.model} · ${app.cfg.api}'
+	app.text(3 + app.ag.agent_id.runes().len, arow, arow_info)
 	ctx.reset()
 	ctx.set_color(c_dim)
 	app.text(1, arow + 1, '╰' + '─'.repeat(w - 4) + '╯')
@@ -2082,7 +2313,11 @@ fn (mut app App) draw() {
 		ctx.bold()
 		ctx.set_color(c_head)
 		trs := app.modal.title.runes()
-		tcell := if trs.len > iw { trs[..iw].string() } else { app.modal.title + ' '.repeat(iw - trs.len) }
+		tcell := if trs.len > iw {
+			trs[..iw].string()
+		} else {
+			app.modal.title + ' '.repeat(iw - trs.len)
+		}
 		app.text(x0, y0 + 1, '│ ${tcell} │')
 		for i, ln in vis {
 			ctx.reset()

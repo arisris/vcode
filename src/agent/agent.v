@@ -14,6 +14,7 @@ pub:
 	tool    string
 	detail  string
 	call_id string
+	sid     string        // owning session id ('' = legacy/active)
 	history []llm.Message // turn_done only
 }
 
@@ -26,9 +27,18 @@ pub mut:
 	allow_always map[string]bool
 	evch         chan UiEvent
 	replych      chan string
+	agent_id     string // 'build' | 'plan' | 'explore' | 'general'
+	sid          string // owning session id for event routing
+	depth        int    // 0 = primary turn, 1 = subagent (no further nesting)
 }
 
 pub fn new_agent(cfg config.Config, evch chan UiEvent, replych chan string) Agent {
+	return new_agent_for(cfg, evch, replych, 'build', '', 0)
+}
+
+pub fn new_agent_for(cfg config.Config, evch chan UiEvent, replych chan string, agent_id string, sid string, depth int) Agent {
+	def := get_agent(agent_id)
+	steps := if def.max_steps > 0 { def.max_steps } else { cfg.max_steps }
 	return Agent{
 		client:       llm.Client{
 			base_url: cfg.base_url
@@ -36,12 +46,33 @@ pub fn new_agent(cfg config.Config, evch chan UiEvent, replych chan string) Agen
 			model:    cfg.model
 			api:      cfg.api
 		}
-		max_steps:    cfg.max_steps
+		max_steps:    steps
 		cfg:          cfg
 		evch:         evch
 		replych:      replych
+		agent_id:     def.id
+		sid:          sid
+		depth:        depth
 		allow_always: {}
 	}
+}
+
+fn (ag &Agent) def() AgentDef {
+	return get_agent(ag.agent_id)
+}
+
+fn (ag &Agent) tool_defs() []llm.ToolDef {
+	d := ag.def()
+	can_spawn := ag.depth == 0 && is_primary(d.id)
+	return tools.definitions_for(can_spawn, d.tools)
+}
+
+fn (ag &Agent) sys_prompt() string {
+	d := ag.def()
+	if d.system != '' {
+		return d.system + ' Work in ${os.getwd()}. Be concise.'
+	}
+	return system_prompt()
 }
 
 pub fn system_prompt() string {
@@ -64,23 +95,25 @@ fn preview(s string, n int) string {
 pub fn (mut ag Agent) run_turn(prompt string) {
 	mut hist := ag.history.clone()
 	if hist.len == 0 || hist[0].role != 'system' {
-		hist.prepend(llm.Message{ role: 'system', content: system_prompt() })
+		hist.prepend(llm.Message{ role: 'system', content: ag.sys_prompt() })
 	}
 	hist << llm.Message{ role: 'user', content: prompt }
-	ag.evch <- UiEvent{ kind: 'status', text: 'thinking...' }
+	sid := ag.sid
+	ag.evch <- UiEvent{ kind: 'status', text: 'thinking...', sid: sid }
+	defs := ag.tool_defs()
 	for _ in 0 .. ag.max_steps {
 		evch := ag.evch
-		res := ag.client.stream_turn(hist, tools.definitions(), fn [evch] (s string) {
-			evch <- UiEvent{ kind: 'text_delta', text: s }
-		}, fn [evch] (tc llm.ToolCall) {
-			evch <- UiEvent{ kind: 'tool_announce', tool: tc.name, detail: preview(tc.arguments, 160), call_id: tc.id }
+		res := ag.client.stream_turn(hist, defs, fn [evch, sid] (s string) {
+			evch <- UiEvent{ kind: 'text_delta', text: s, sid: sid }
+		}, fn [evch, sid] (tc llm.ToolCall) {
+			evch <- UiEvent{ kind: 'tool_announce', tool: tc.name, detail: preview(tc.arguments, 160), call_id: tc.id, sid: sid }
 		}) or {
-			ag.evch <- UiEvent{ kind: 'turn_error', text: err.msg() }
+			ag.evch <- UiEvent{ kind: 'turn_error', text: err.msg(), sid: sid }
 			return
 		}
 		if res.tool_calls.len == 0 {
 			hist << llm.Message{ role: 'assistant', content: res.text }
-			ag.evch <- UiEvent{ kind: 'turn_done', text: res.text, history: hist }
+			ag.evch <- UiEvent{ kind: 'turn_done', text: res.text, history: hist, sid: sid }
 			ag.history = hist
 			return
 		}
@@ -99,16 +132,34 @@ pub fn (mut ag Agent) run_turn(prompt string) {
 		}
 	}
 	hist << llm.Message{ role: 'assistant', content: '(stopped after ${ag.max_steps} steps)' }
-	ag.evch <- UiEvent{ kind: 'turn_done', text: '(stopped after ${ag.max_steps} steps)', history: hist }
+	ag.evch <- UiEvent{ kind: 'turn_done', text: '(stopped after ${ag.max_steps} steps)', history: hist, sid: sid }
 	ag.history = hist
 }
 
 fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
+	sid := ag.sid
 	ag.evch <- UiEvent{
 		kind:    'tool_args'
 		tool:    tc.name
 		text:    preview(tc.arguments, 300)
 		call_id: tc.id
+		sid:     sid
+	}
+	// subagent delegation (primaries only, never nested)
+	if tc.name == 'subagent' {
+		return ag.run_subagent_tool(tc)
+	}
+	if !tools.allows(ag.def().tools, tc.name) {
+		res := 'denied for agent ${ag.agent_id}: no ${tc.name} access'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    tc.name
+			text:    res
+			detail:  'denied'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
 	}
 	policy := ag.cfg.policy_for(tc.name)
 	mut decision := tools.decide(policy)
@@ -121,6 +172,7 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 			tool:    tc.name
 			detail:  preview(tc.arguments, 300)
 			call_id: tc.id
+			sid:     sid
 		}
 		reply := <-ag.replych
 		match reply {
@@ -136,6 +188,7 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 					text:    res
 					detail:  'denied'
 					call_id: tc.id
+					sid:     sid
 				}
 				return res
 			}
@@ -148,10 +201,11 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 			text:    res
 			detail:  'denied'
 			call_id: tc.id
+			sid:     sid
 		}
 		return res
 	}
-	ag.evch <- UiEvent{ kind: 'status', text: 'running ${tc.name}...' }
+	ag.evch <- UiEvent{ kind: 'status', text: 'running ${tc.name}...', sid: sid }
 	r := tools.execute(tc.name, tc.arguments)
 	mut out := r.output
 	if r.is_error {
@@ -163,6 +217,97 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 		text:    preview(r.output, 500)
 		detail:  if r.is_error { 'failed' } else { 'ok' }
 		call_id: tc.id
+		sid:     sid
 	}
 	return out
+}
+
+// run_subagent_tool executes the `subagent` tool inline: a fresh child context
+// with the target's system prompt and allow-list, same LLM client and approval
+// channel. Child text/tool streams stay silent; only the summary returns.
+// Depth > 0 never spawns (no nesting).
+fn (mut ag Agent) run_subagent_tool(tc llm.ToolCall) string {
+	sid := ag.sid
+	if ag.depth > 0 {
+		res := 'denied: subagents cannot launch further subagents'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'subagent'
+			text:    res
+			detail:  'denied'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
+	}
+	target := tools.arg_str(tc.arguments, 'agent').trim_space().to_lower()
+	subprompt := tools.arg_str(tc.arguments, 'prompt')
+	if target == '' || subprompt == '' {
+		res := 'subagent: need agent (explore|general) and prompt'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'subagent'
+			text:    res
+			detail:  'failed'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
+	}
+	if !can_launch(ag.agent_id, target) {
+		res := 'subagent: cannot launch `${target}` from `${ag.agent_id}`'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'subagent'
+			text:    res
+			detail:  'denied'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
+	}
+	ag.evch <- UiEvent{ kind: 'status', text: 'subagent ${target} running...', sid: sid }
+	mut child := new_agent_for(ag.cfg, ag.evch, ag.replych, target, sid, ag.depth + 1)
+	child.allow_always = ag.allow_always.clone()
+	defs := child.tool_defs()
+	mut hist := [llm.Message{ role: 'system', content: child.sys_prompt() },
+		llm.Message{ role: 'user', content: subprompt }]
+	mut last_text := ''
+	for _ in 0 .. child.max_steps {
+		res := child.client.stream_turn(hist, defs, fn (_ string) {}, fn (_ llm.ToolCall) {}) or {
+			errs := 'subagent ${target} error: ${err.msg()}'
+			ag.evch <- UiEvent{
+				kind:    'tool_result'
+				tool:    'subagent'
+				text:    errs
+				detail:  'failed'
+				call_id: tc.id
+				sid:     sid
+			}
+			return errs
+		}
+		last_text = res.text
+		if res.tool_calls.len == 0 {
+			break
+		}
+		hist << llm.Message{ role: 'assistant', content: res.text, tool_calls: res.tool_calls }
+		for ctc in res.tool_calls {
+			out := child.run_tool(ctc)
+			hist << llm.Message{ role: 'tool', content: out, tool_call_id: ctc.id }
+		}
+	}
+	ag.allow_always = child.allow_always.clone()
+	if last_text == '' {
+		last_text = '(subagent ${target} finished with no summary)'
+	}
+	capped := if last_text.len > 4000 { last_text[..4000] + '\n... [truncated]' } else { last_text }
+	ag.evch <- UiEvent{
+		kind:    'tool_result'
+		tool:    'subagent'
+		text:    preview(capped, 500)
+		detail:  'ok'
+		call_id: tc.id
+		sid:     sid
+	}
+	return 'subagent ${target} result:\n' + capped
 }

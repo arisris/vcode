@@ -19,6 +19,7 @@ fn usage() {
 		'options:\n' +
 		'  -p, --prompt TEXT   run one prompt and exit\n' +
 		'  --model NAME        override model\n' +
+		'  --agent NAME        plan | build (default build)\n' +
 		'  --api WIRE          chat | responses | auto\n' +
 		'  --base-url URL      override base URL\n' +
 		'  --max-steps N       cap agent steps\n' +
@@ -69,6 +70,18 @@ fn main() {
 				i++
 				if i < args.len {
 					cfg.model = args[i]
+				}
+			}
+			'--agent' {
+				i++
+				if i < args.len {
+					a2 := args[i].to_lower()
+					if a2 == 'plan' || a2 == 'build' {
+						cfg.agent = a2
+					} else {
+						eprintln('unknown agent `${args[i]}` (plan|build)')
+						exit(1)
+					}
 				}
 			}
 			'--api' {
@@ -125,7 +138,7 @@ fn main() {
 fn run_print(mut cfg config.Config, prompt string) {
 	evch := chan agent.UiEvent{cap: 512}
 	replych := chan string{cap: 8}
-	mut ag := agent.new_agent(cfg, evch, replych)
+	mut ag := agent.new_agent_for(cfg, evch, replych, cfg.agent, '', 0)
 	spawn worker(ag, prompt)
 	for {
 		ev := <-evch

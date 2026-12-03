@@ -1,5 +1,6 @@
 module tui
 
+import agent
 import term.ui
 
 fn test_input_visuals_basic() {
@@ -279,17 +280,30 @@ fn test_switch_tab_swaps_state() {
 	assert app.transcript.len == 0
 }
 
-fn test_switch_tab_refused_when_busy() {
+fn test_switch_tab_allowed_when_busy() {
 	mut app := &App{}
 	app.sessions = [
 		Session{ id: 's1', title: 'a', model: 'm' },
 		Session{ id: 's2', title: 'b', model: 'm' },
 	]
 	app.active = 0
+	app.sessions[0].busy = true
 	app.busy = true
+	assert app.switch_tab(1) == true
+	assert app.active == 1
+}
+
+fn test_switch_tab_refused_when_pending() {
+	mut app := &App{}
+	app.sessions = [
+		Session{ id: 's1', title: 'a', model: 'm' },
+		Session{ id: 's2', title: 'b', model: 'm' },
+	]
+	app.active = 0
+	app.has_pending = true
 	assert app.switch_tab(1) == false
 	assert app.active == 0
-	assert app.status == 'busy — wait for the turn to finish'
+	assert app.status == 'answer the pending approval first (y/a/n)'
 }
 
 fn test_wheel_direction_compensates_v_inversion() {
@@ -329,4 +343,70 @@ fn test_toggle_tool_at() {
 	assert app.toggle_tool_at(2) == false
 	assert app.toggle_tool_at(99) == false
 	assert app.transcript[1].open == false
+}
+
+fn test_toggle_tool_anchors_viewport() {
+	mut app := &App{
+		transcript: [
+			Block{ kind: 'tool', head: 'read(f)', body: 'content here' },
+		]
+	}
+	app.tool_heads = [ToolHead{ blk: 0, first: 0, last: 1 }]
+	// expanding from a pinned-bottom view must anchor: head keeps its row,
+	// body pushes downward instead of yanking the viewport to the bottom
+	app.follow = true
+	app.view_top = 0
+	assert app.toggle_tool_at(0) == true
+	assert app.transcript[0].open == true
+	assert app.follow == false
+	assert app.view_top == 0
+}
+
+fn test_close_busy_tab_refused() {
+	mut app := &App{}
+	app.sessions = [
+		Session{ id: 's1', title: 'a', model: 'm' },
+		Session{ id: 's2', title: 'b', model: 'm', busy: true },
+	]
+	app.active = 0
+	app.close_tab_at(1)
+	assert app.sessions.len == 2
+	assert app.status == 'tab is busy — wait for the turn to finish'
+}
+
+fn test_background_event_routes_to_session() {
+	mut app := &App{}
+	app.sessions = [
+		Session{ id: 's1', title: 'a', model: 'm', busy: true },
+		Session{ id: 's2', title: 'b', model: 'm', busy: true },
+	]
+	app.active = 0
+	app.apply(agent.UiEvent{ kind: 'text_delta', text: 'hi', sid: 's2' })
+	assert app.sessions[1].streaming == 'hi'
+	assert app.streaming == ''
+	app.apply(agent.UiEvent{ kind: 'turn_done', text: 'done', history: [], sid: 's2' })
+	assert app.sessions[1].busy == false
+	assert app.sessions[1].transcript.len == 1
+}
+
+fn test_session_lines_show_agent_and_busy() {
+	mut app := &App{}
+	app.sessions = [
+		Session{ id: 's1', title: 'a', model: 'm', agent: 'plan' },
+		Session{ id: 's2', title: 'b', model: 'm', agent: 'build', busy: true },
+	]
+	app.active = 0
+	lines := app.session_lines()
+	assert lines[0].contains('[plan]')
+	assert lines[1].contains('[build]') && lines[1].contains('running')
+}
+
+fn test_cmd_list_ascending() {
+	for i in 1 .. cmd_list.len {
+		assert cmd_list[i - 1].name < cmd_list[i].name
+	}
+	// '/' alone lists every command in that order
+	mut app := &App{}
+	app.input = '/'
+	assert app.cmd_matches().len == cmd_list.len
 }

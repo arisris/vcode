@@ -67,3 +67,23 @@ fn test_glob_list_grep_bash() {
 	assert ru.is_error
 	os.rm(p) or {}
 }
+
+fn test_definitions_for_filters_and_subagent() {
+	base := definitions()
+	assert base.len == 7
+	ro := definitions_for(false, ['read', 'glob', 'grep', 'list'])
+	assert ro.len == 4
+	for t in ro {
+		assert t.name != 'subagent'
+	}
+	with_sub := definitions_for(true, [])
+	assert with_sub.len == 8
+	assert with_sub.last().name == 'subagent'
+	ro_sub := definitions_for(true, ['read', 'glob', 'grep', 'list'])
+	assert ro_sub.len == 5
+	assert ro_sub.last().name == 'subagent'
+	assert allows(['read'], 'read') == true
+	assert allows(['read'], 'write') == false
+	assert allows([], 'bash') == true
+	assert allows([], 'subagent') == false
+}
