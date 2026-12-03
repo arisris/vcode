@@ -2,11 +2,12 @@
 
 // build.vsh — task runner for vcode (make-style, pure V, no other runtime).
 //
-//   v run build.vsh [task] [args]   or   ./build.vsh [task] [args] (chmod +x)
+//   v run scripts/build.vsh [task] [args]   or   ./scripts/build.vsh [task] [args] (chmod +x)
 //
 // tasks:
-//   build          dev binaries: ./bin/vcode + ./bin/fake_server + ./bin/mcp_fake (default)
-//   prod           optimized + stripped binaries (for release)
+//   build          dev binary: ./bin/vcode (default; fake servers need no
+//                  build — they run directly as scripts/*.vsh scripts)
+//   prod           optimized + stripped binary (for release)
 //   test           run all unit tests (tui, llm, tools, agent, config, mcp)
 //   e2e [mode]     offline end-to-end: fake server + `vcode -p` (mode: chat|responses)
 //   e2e-mcp        offline MCP end-to-end: local + remote fake servers + --list-tools
@@ -18,6 +19,8 @@ import time
 const vbin = 'v'
 const e2e_port = '8473'
 const e2e_mcp_port = '8475'
+const fake_server_vsh = 'scripts/fake_server.vsh'
+const mcp_fake_vsh = 'scripts/mcp_fake.vsh'
 
 // run executes cmd via /bin/sh -c (needed for pipes, redirects, `&`).
 fn run(cmd string) string {
@@ -36,18 +39,18 @@ fn run(cmd string) string {
 fn task_build() {
 	run('mkdir -p bin')
 	run('${vbin} -o bin/vcode ./src')
-	run('${vbin} -o bin/fake_server ./e2e')
-	run('${vbin} -o bin/mcp_fake ./e2e/mcp_fake')
+	// stale pre-vsh fake binaries (if any) only confuse: scripts/*.vsh run via
+	// `v run` and never land in bin/
+	os.exec(['/bin/sh', '-c', 'rm -f bin/fake_server bin/mcp_fake'])
 }
 
 fn task_prod() {
 	run('mkdir -p bin')
 	run('${vbin} -prod -o bin/vcode ./src')
-	run('${vbin} -prod -o bin/fake_server ./e2e')
-	run('${vbin} -prod -o bin/mcp_fake ./e2e/mcp_fake')
+	os.exec(['/bin/sh', '-c', 'rm -f bin/fake_server bin/mcp_fake'])
 	has_strip := os.exec(['/bin/sh', '-c', 'command -v strip'])
 	if has_strip.exit_code == 0 {
-		run('strip bin/vcode bin/fake_server bin/mcp_fake')
+		run('strip bin/vcode')
 	} else {
 		println('(strip not found, skipping)')
 	}
@@ -68,14 +71,25 @@ fn wait_for_port(port string) bool {
 	return false
 }
 
+// start_bg runs cmd in the background, records its pid in pidfile, and
+// returns immediately. Pidfiles avoid `pkill` (which can self-match and
+// nuke the wrong process) — cleanup kills exactly what was started.
+fn start_bg(cmd string, pidfile string) {
+	os.exec(['/bin/sh', '-c', '${cmd} >/tmp/${pidfile}.log 2>&1 & echo $! > /tmp/${pidfile}.pid'])
+}
+
+fn kill_bg(pidfile string) {
+	os.exec(['/bin/sh', '-c', 'kill $(cat /tmp/${pidfile}.pid 2>/dev/null) 2>/dev/null'])
+}
+
 fn task_e2e(mode string) {
 	if mode != 'chat' && mode != 'responses' {
 		eprintln('e2e mode must be chat or responses (got `${mode}`)')
 		exit(1)
 	}
 	task_build()
-	os.exec(['/bin/sh', '-c', 'pkill -x fake_server 2>/dev/null'])
-	os.exec(['/bin/sh', '-c', './bin/fake_server ${mode} ${e2e_port} >/tmp/vcode_e2e.log 2>&1 &'])
+	kill_bg('vcode_e2e')
+	start_bg('${vbin} run ${fake_server_vsh} ${mode} ${e2e_port}', 'vcode_e2e')
 	if !wait_for_port(e2e_port) {
 		eprintln('fake server did not start; log:')
 		eprintln(os.read_file('/tmp/vcode_e2e.log') or { '(no log)' })
@@ -86,7 +100,7 @@ fn task_e2e(mode string) {
 	println('+ ${cmd}')
 	res := os.exec(['/bin/sh', '-c', cmd])
 	println(res.output)
-	os.exec(['/bin/sh', '-c', 'pkill -x fake_server 2>/dev/null'])
+	kill_bg('vcode_e2e')
 	want := if mode == 'chat' { 'hello-fake' } else { 'fake-ok confirmed' }
 	if res.exit_code != 0 || !res.output.contains(want) {
 		eprintln('E2E FAILED (mode=${mode}): expected `${want}` in output')
@@ -101,10 +115,11 @@ fn task_e2e(mode string) {
 // names (fake-local.echo_text, fake-remote.echo_text) must be listed.
 fn task_e2e_mcp() {
 	task_build()
-	os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
-	abs_fake := os.join_path(os.getwd(), 'bin/mcp_fake')
-	os.exec(['/bin/sh', '-c',
-		'./bin/mcp_fake --remote ${e2e_mcp_port} >/tmp/vcode_mcp_remote.log 2>&1 &'])
+	kill_bg('vcode_mcp_remote')
+	// local stdio transport spawns `v run <abs path>`; remote runs the same
+	// script as a background HTTP server
+	abs_vsh := os.join_path(os.getwd(), mcp_fake_vsh)
+	start_bg('${vbin} run ${mcp_fake_vsh} --remote ${e2e_mcp_port}', 'vcode_mcp_remote')
 	if !wait_for_port(e2e_mcp_port) {
 		eprintln('mcp fake remote server did not start; log:')
 		eprintln(os.read_file('/tmp/vcode_mcp_remote.log') or { '(no log)' })
@@ -116,7 +131,7 @@ fn task_e2e_mcp() {
 		eprintln('cannot create ${tmp}: ${err.msg()}')
 		exit(1)
 	}
-	conf := '{"mcp":{"fake-local":{"transport":"local","command":["${abs_fake}"],"enabled":true},"fake-remote":{"transport":"remote","url":"http://127.0.0.1:${e2e_mcp_port}/mcp","enabled":true}}}'
+	conf := '{"mcp":{"fake-local":{"transport":"local","command":["${vbin}","run","${abs_vsh}"],"enabled":true},"fake-remote":{"transport":"remote","url":"http://127.0.0.1:${e2e_mcp_port}/mcp","enabled":true}}}'
 	os.write_file(os.join_path(tmp, '.config/vcode/vcode.json'), conf) or {
 		eprintln('cannot write test config: ${err.msg()}')
 		exit(1)
@@ -127,17 +142,16 @@ fn task_e2e_mcp() {
 	println(res.output)
 	if res.exit_code != 0 || !res.output.contains('fake-local.echo_text')
 		|| !res.output.contains('fake-remote.echo_text') {
-		os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
+		kill_bg('vcode_mcp_remote')
 		eprintln('E2E-MCP FAILED: expected both fake tools in --list-tools output')
 		exit(1)
 	}
 	// live tools/call round-trip through both transports
-	abs_bin := os.join_path(os.getwd(), 'bin/mcp_fake')
-	live_cmd := 'VCODE_MCP_FAKE_BIN=${abs_bin} VCODE_MCP_REMOTE_URL=http://127.0.0.1:${e2e_mcp_port}/mcp ${vbin} test src/mcp/ 2>&1'
+	live_cmd := 'VCODE_MCP_FAKE_BIN=${abs_vsh} VCODE_MCP_REMOTE_URL=http://127.0.0.1:${e2e_mcp_port}/mcp ${vbin} test src/mcp/ 2>&1'
 	println('+ ${live_cmd}')
 	live := os.exec(['/bin/sh', '-c', live_cmd])
 	println(live.output)
-	os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
+	kill_bg('vcode_mcp_remote')
 	if live.exit_code != 0 {
 		eprintln('E2E-MCP FAILED: live tools/call round-trip failed')
 		exit(1)
@@ -151,7 +165,7 @@ fn task_clean() {
 }
 
 fn usage() {
-	println('usage: v run build.vsh [build|prod|test|e2e [chat|responses]|e2e-mcp|clean|help]')
+	println('usage: v run scripts/build.vsh [build|prod|test|e2e [chat|responses]|e2e-mcp|clean|help]')
 }
 
 task := if os.args.len > 1 { os.args[1] } else { 'build' }

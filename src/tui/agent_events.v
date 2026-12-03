@@ -50,6 +50,7 @@ fn (mut app App) apply(ev agent.UiEvent) {
 		'approval_request' {
 			app.pending = Pending{ tool: ev.tool, detail: ev.detail, call_id: ev.call_id }
 			app.has_pending = true
+			app.perm_sel = 0
 			app.sync_live_to_active()
 		}
 		'status' {
@@ -116,6 +117,7 @@ fn (mut app App) apply_to_session(idx int, ev agent.UiEvent) {
 		'approval_request' {
 			s.pending = Pending{ tool: ev.tool, detail: ev.detail, call_id: ev.call_id }
 			s.has_pending = true
+			s.perm_sel = 0
 			// pull the user to the tab that needs a decision
 			app.save_current()
 			app.active = idx
@@ -163,6 +165,7 @@ fn (mut app App) sync_live_to_active() {
 	app.sessions[app.active].status = app.status
 	app.sessions[app.active].pending = app.pending
 	app.sessions[app.active].has_pending = app.has_pending
+	app.sessions[app.active].perm_sel = app.perm_sel
 	app.sessions[app.active].open_tool = app.open_tool
 	app.sessions[app.active].open_call = app.open_call
 	app.sessions[app.active].follow = app.follow

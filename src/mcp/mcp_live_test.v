@@ -3,12 +3,22 @@ module mcp
 import config
 import os
 
-// Live round-trip tests against e2e/mcp_fake. They only run when the
-// e2e task provides VCODE_MCP_FAKE_BIN (path to the built mcp_fake);
+// Live round-trip tests against scripts/mcp_fake.vsh. They only run when the
+// e2e task provides VCODE_MCP_FAKE_BIN (path to the fake script — a `.vsh`
+// path runs via `v run`, anything else spawns directly as a binary);
 // plain `v test` skips them so unit runs stay offline and fast.
 // The remote case expects the task's fake server on VCODE_MCP_REMOTE_URL.
 fn live_bin() string {
 	return os.getenv('VCODE_MCP_FAKE_BIN')
+}
+
+// live_cmd maps the env path to a spawn command: `.vsh` scripts run through
+// `v run`, compiled binaries execute directly.
+fn live_cmd(bin string) []string {
+	if bin.ends_with('.vsh') {
+		return ['v', 'run', bin]
+	}
+	return [bin]
 }
 
 fn live_url() string {
@@ -24,7 +34,7 @@ fn test_live_local_call_round_trip() {
 		mcp: {
 			'fake-local': config.McpConf{
 				transport: 'local'
-				command:   [bin]
+				command:   live_cmd(bin)
 				enabled:   true
 				timeout_s: 15
 			}

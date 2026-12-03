@@ -80,7 +80,7 @@ fn (mut app App) submit() {
 		return
 	}
 	if app.any_pending() {
-		app.status = 'resolve the pending approval first (y/a/n)'
+		app.status = 'resolve the pending approval first (y/a/n, arrows+enter)'
 		return
 	}
 	if app.busy {
@@ -142,6 +142,7 @@ fn (mut app App) run_command(cmd string) {
 				'/mcp        list MCP servers (enter toggle · r reconnect)',
 				'/model      select model',
 				'/new        new session tab (parallel agents)',
+				'/perms      view/change tool permissions',
 				'/sessions   list sessions (enter switch · ctrl+d delete)',
 				'@/path       mention file (autocomplete · tab completes)',
 				'',
@@ -154,7 +155,7 @@ fn (mut app App) run_command(cmd string) {
 				'  ctrl+w close tab (header x is clickable)',
 				'  drag select text (transcript + input) · right-click copies',
 				'  click tool head (▸/▾) expands/collapses its result',
-				'  y allow · a always · n deny (permission prompt)',
+				'  y allow · a always · n deny (permission card: arrows+enter, click)',
 			])
 		}
 		'/sessions' {
@@ -166,12 +167,19 @@ fn (mut app App) run_command(cmd string) {
 		}
 		'/new' {
 			if app.has_pending {
-				app.status = 'answer the pending approval first (y/a/n)'
+				app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 			} else {
 				app.save_current()
 				app.active = app.new_session()
 				app.load_active()
 			}
+		}
+		'/perms' {
+			app.open_modal('permissions (up/down move, left/right cycle, esc close)',
+				perm_lines(app.cfg))
+			app.modal.selectable = true
+			app.modal.tag = 'perms'
+			app.modal.sel = 0
 		}
 		'/agent' {
 			items := agent.primary_agents()
@@ -321,6 +329,14 @@ fn (mut app App) apply_modal() {
 		}
 		return
 	}
+	if app.modal.tag == 'perms' {
+		// enter just closes: every left/right cycle already applied live
+		// to both cfg copies and saved to vcode.json (like /mcp toggles)
+		app.status = 'permissions saved to vcode.json'
+		app.follow = true
+		app.has_modal = false
+		return
+	}
 	if app.modal.tag == 'mcp' {
 		// enter toggles the selected server and refreshes in place (stays open
 		// so several servers can be flipped without reopening /mcp)
@@ -457,6 +473,60 @@ fn input_wrap_w(w int) int {
 	}
 	return v
 }
+
+// empty_box_w caps the new-session input width (narrow, centered).
+fn empty_box_w(w int) int {
+	mut bw := w - 2
+	if bw > 72 {
+		bw = 72
+	}
+	if bw < 10 {
+		bw = 10
+	}
+	return bw
+}
+
+// empty_box_x centers a bw-wide box on a w-wide screen.
+fn empty_box_x(w int, bw int) int {
+	mut bx := (w - bw) / 2
+	if bx < 1 {
+		bx = 1
+	}
+	return bx
+}
+
+// input_vw returns the wrap width matching the drawn box: the narrow box
+// on empty sessions, the full-width box otherwise (headless → default).
+fn (app &App) input_vw() int {
+	if app.input_bw > 0 {
+		mut v := app.input_bw - 5
+		if v < 8 {
+			v = 8
+		}
+		return v
+	}
+	return input_wrap_w(app.term_w())
+}
+
+// empty_sub sits under the logo on fresh sessions. Pure ASCII on
+// purpose: it is screen-centered, so rune count must equal cell width
+// (the old '·' middle dot renders 2 cells wide on some terminals and
+// shifted the subtitle 1 col left of the logo).
+const empty_sub = 'New Session - type to begin'
+
+// logo_lines is the empty-state title: figlet 'standard' rendering of
+// "VCode". Pure ASCII only: every rune is unambiguously single-cell on
+// all terminals (block characters like █ can render double-width on
+// CJK-configured terminals and shear the art apart).
+// Lines are left-aligned as a block and right-padded to equal width
+// at draw time, then the block is centered.
+const logo_lines = [
+	r'__     ______          _',
+	r'\ \   / / ___|___   __| | ___',
+	r' \ \ / / |   / _ \ / _` |/ _ \',
+	r'  \ V /| |__| (_) | (_| |  __/',
+	r'   \_/  \____\___/ \__,_|\___|',
+]
 
 // IVis is one wrapped visual row with its rune range in the whole input.
 struct IVis {

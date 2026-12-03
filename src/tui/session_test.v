@@ -100,7 +100,7 @@ fn test_switch_tab_refused_when_pending() {
 	app.has_pending = true
 	assert app.switch_tab(1) == false
 	assert app.active == 0
-	assert app.status == 'answer the pending approval first (y/a/n)'
+	assert app.status == 'answer the pending approval first (y/a/n, arrows+enter)'
 }
 
 fn test_close_busy_tab_refused() {
@@ -275,5 +275,5 @@ fn test_plus_button_opens_new_session() {
 	app.has_pending = true
 	app.handle_click(11, 0)
 	assert app.sessions.len == 2
-	assert app.status == 'answer the pending approval first (y/a/n)'
+	assert app.status == 'answer the pending approval first (y/a/n, arrows+enter)'
 }

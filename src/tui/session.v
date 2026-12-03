@@ -103,6 +103,7 @@ fn (mut app App) save_current() {
 	app.sessions[app.active].status = app.status
 	app.sessions[app.active].pending = app.pending
 	app.sessions[app.active].has_pending = app.has_pending
+	app.sessions[app.active].perm_sel = app.perm_sel
 	app.sessions[app.active].open_tool = app.open_tool
 	app.sessions[app.active].open_call = app.open_call
 }
@@ -127,6 +128,7 @@ fn (mut app App) load_active() {
 	app.status = s.status
 	app.pending = s.pending
 	app.has_pending = s.has_pending
+	app.perm_sel = s.perm_sel
 	app.open_tool = s.open_tool
 	app.open_call = s.open_call
 }
@@ -165,7 +167,7 @@ fn (mut app App) switch_tab(i int) bool {
 		return false
 	}
 	if app.has_pending {
-		app.status = 'answer the pending approval first (y/a/n)'
+		app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 		return false
 	}
 	app.save_current()

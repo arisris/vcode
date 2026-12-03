@@ -47,7 +47,7 @@ fn test_mention_span_paren_not_opener() {
 }
 
 fn test_ignore_rules_subset() {
-	r := IgnoreRules{patterns: ['build/', '*.log', 'secret.txt', '/rooted.txt', 'dist/*']}
+	r := IgnoreRules{ patterns: ['build/', '*.log', 'secret.txt', '/rooted.txt', 'dist/*'] }
 	assert r.ignored('build/out.o', false)
 	assert r.ignored('build', true)
 	assert r.ignored('a/debug.log', false)
@@ -61,7 +61,8 @@ fn test_ignore_rules_subset() {
 }
 
 fn test_rank_prefix_before_substring() {
-	files := [MentionItem{'tui/tui.v', false}, MentionItem{'main.v', false}, MentionItem{'tui/mention.v', false}]
+	files := [MentionItem{'tui/tui.v', false}, MentionItem{'main.v', false},
+		MentionItem{'tui/mention.v', false}]
 	mm := rank_mentions(files, 'tui', 50)
 	assert mm.len == 2
 	assert files[mm[0]].path == 'tui/tui.v'
@@ -124,7 +125,8 @@ fn test_accept_mention_file() {
 	assert app.cursor == app.input.len
 }
 
-fn test_accept_mention_dir_drills_in() {	mut app := &App{
+fn test_accept_mention_dir_drills_in() {
+	mut app := &App{
 		input:  'see @t'
 		cursor: 5
 	}

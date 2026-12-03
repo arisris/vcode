@@ -78,6 +78,83 @@ fn load_dotenv() {
 	}
 }
 
+// norm_policy cleans a policy string: lowercase, trimmed, and only
+// 'allow' | 'ask' | 'deny' pass through — anything else keeps fallback
+// (decide() would treat garbage as ask anyway, but clean values here
+// keep the saved config and any UI display predictable).
+fn norm_policy(v string, fallback string) string {
+	p := v.trim_space().to_lower()
+	return if p == 'allow' || p == 'ask' || p == 'deny' { p } else { fallback }
+}
+
+// perm_tools lists builtin tools in stable (help/modal) order.
+pub const perm_tools = ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'list']
+
+// perm_descs is a one-line hint per tool for the /perms modal.
+pub const perm_descs = {
+	'read':  'read files'
+	'write': 'create/overwrite files'
+	'edit':  'patch files'
+	'bash':  'run shell commands'
+	'glob':  'find files by pattern'
+	'grep':  'search file contents'
+	'list':  'list directories'
+}
+
+// norm_perms normalizes hand-edited vcode.json values against defaults
+// (unknown strings fall back per tool, so decide() never sees garbage).
+pub fn (mut c Config) norm_perms() {
+	d := Permissions{}
+	c.perms.read = norm_policy(c.perms.read, d.read)
+	c.perms.write = norm_policy(c.perms.write, d.write)
+	c.perms.edit = norm_policy(c.perms.edit, d.edit)
+	c.perms.bash = norm_policy(c.perms.bash, d.bash)
+	c.perms.glob = norm_policy(c.perms.glob, d.glob)
+	c.perms.grep = norm_policy(c.perms.grep, d.grep)
+	c.perms.list = norm_policy(c.perms.list, d.list)
+}
+
+// set_perm sets one tool policy (normalized); false when the tool is unknown.
+pub fn (mut c Config) set_perm(tool string, policy string) bool {
+	p := norm_policy(policy, 'ask')
+	match tool {
+		'read' {
+			c.perms.read = p
+		}
+		'write' {
+			c.perms.write = p
+		}
+		'edit' {
+			c.perms.edit = p
+		}
+		'bash' {
+			c.perms.bash = p
+		}
+		'glob' {
+			c.perms.glob = p
+		}
+		'grep' {
+			c.perms.grep = p
+		}
+		'list' {
+			c.perms.list = p
+		}
+		else {
+			return false
+		}
+	}
+	return true
+}
+
+// next_policy cycles allow -> ask -> deny -> allow.
+pub fn next_policy(cur string) string {
+	return match cur {
+		'allow' { 'ask' }
+		'ask' { 'deny' }
+		else { 'allow' }
+	}
+}
+
 // load reads ~/.config/vcode/vcode.json (if present) and applies
 // VCODE_*/OPENAI_* environment overrides. Writes defaults on first run.
 // A `./.env` file (if present) is loaded first; real environment wins.
@@ -117,6 +194,8 @@ pub fn load() Config {
 	if v := os.getenv_opt('VCODE_API') {
 		c.api = v.to_lower()
 	}
+	// vcode.json values may be hand-edited: normalize against defaults
+	c.norm_perms()
 	if c.max_steps <= 0 {
 		c.max_steps = 25
 	}

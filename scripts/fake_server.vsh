@@ -1,14 +1,14 @@
+#!/usr/bin/env -S v run
+
 // Fake OpenAI-compatible server for vcode end-to-end tests (no network needed).
 //
-// Usage: fake_server [chat|responses] [port]
+// Usage: v run scripts/fake_server.vsh [chat|responses] [port]
 // Defaults: mode=chat, port=8471.
 //
-// Behavior mirrors the old e2e_fake_server.py: request 1 answers with a tool
-// call (arguments split across two SSE chunks to exercise incremental parsing),
-// request 2 asserts the tool result came back and answers with final text.
-// Any later request gets a trivial "done" chunk.
-module main
-
+// Behavior: request 1 answers with a tool call (arguments split across two
+// SSE chunks to exercise incremental parsing), request 2 asserts the tool
+// result came back and answers with final text. Any later request gets a
+// trivial "done" chunk.
 import net.http
 import os
 import sync
@@ -20,7 +20,7 @@ mut:
 	seen int
 }
 
-// --- canned SSE payloads (byte-identical in shape to the old python server) ---
+// --- canned SSE payloads ---
 
 const chat_tool_chunks = [
 	'{"choices": [{"delta": {"content": "Checking the file now. "}}]}',
@@ -116,23 +116,21 @@ fn (mut fh FakeHandler) handle(req http.Request) http.Response {
 	return fh.chat(n, req.data.replace(' ', ''))
 }
 
-fn main() {
-	mode := if os.args.len > 1 { os.args[1] } else { 'chat' }
-	port := if os.args.len > 2 { os.args[2].int() } else { 8471 }
-	if mode != 'chat' && mode != 'responses' {
-		eprintln('usage: fake_server [chat|responses] [port]')
-		exit(1)
-	}
-	if port <= 0 || port > 65535 {
-		eprintln('invalid port: ${os.args[2]}')
-		exit(1)
-	}
-	mut s := &http.Server{
-		addr:                 '127.0.0.1:${port}'
-		handler:              &FakeHandler{
-			mode: mode
-		}
-		show_startup_message: false
-	}
-	s.listen_and_serve()
+mode := if os.args.len > 1 { os.args[1] } else { 'chat' }
+port := if os.args.len > 2 { os.args[2].int() } else { 8471 }
+if mode != 'chat' && mode != 'responses' {
+	eprintln('usage: v run scripts/fake_server.vsh [chat|responses] [port]')
+	exit(1)
 }
+if port <= 0 || port > 65535 {
+	eprintln('invalid port: ${os.args[2]}')
+	exit(1)
+}
+mut s := &http.Server{
+	addr:                 '127.0.0.1:${port}'
+	handler:              &FakeHandler{
+		mode: mode
+	}
+	show_startup_message: false
+}
+s.listen_and_serve()

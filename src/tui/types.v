@@ -35,6 +35,14 @@ const spin_frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠾', '⠦', '⠧', '�
 // active session tab background (inactive tabs stay unhighlighted)
 const c_tab_bg = ui.Color{ r: 55, g: 60, b: 78 }
 
+// modal dialog background (opaque panel so the input box and transcript
+// behind it never bleed through the gaps)
+const c_modal_bg = ui.Color{ r: 26, g: 30, b: 46 }
+
+// modal_max_w caps dialog width on wide terminals (matches the
+// centered new-session input width so panels fully cover it)
+const modal_max_w = 72
+
 struct Block {
 mut:
 	kind string // 'user' | 'assistant' | 'tool' | 'error' | 'info'
@@ -57,6 +65,14 @@ mut:
 	call_id string
 }
 
+// PermHit is a clickable approval-card button (0-based coords, same as text()).
+struct PermHit {
+	x0     int // inclusive
+	x1     int // exclusive
+	y      int
+	action string // 'allow' | 'allow-always' | 'deny'
+}
+
 struct CmdInfo {
 	name string
 	desc string
@@ -70,14 +86,16 @@ const cmd_list = [
 	CmdInfo{'/mcp', 'list MCP servers'},
 	CmdInfo{'/model', 'select model'},
 	CmdInfo{'/new', 'new session'},
+	CmdInfo{'/perms', 'view/change tool permissions'},
 	CmdInfo{'/sessions', 'list sessions'},
 ]
 
 // aliases resolve to a main command; they never appear in the popup
 // but typing them still matches (and submits) their target.
 const cmd_aliases = {
-	'/q':    '/exit'
-	'/quit': '/exit'
+	'/q':           '/exit'
+	'/quit':        '/exit'
+	'/permissions': '/perms'
 }
 
 // fallback candidates for the /model picker; the active model is
@@ -121,6 +139,7 @@ pub mut:
 	status      string = 'ready'
 	pending     Pending
 	has_pending bool
+	perm_sel    int // approval-card button (0=yes, 1=always, 2=no)
 	// just_done stamps a finished turn: '~' shows whenever the tab is
 	// active (hidden while inactive, like the cross); /clear resets it
 	just_done bool
@@ -155,6 +174,7 @@ mut:
 	spin        int
 	pending     Pending
 	has_pending bool
+	perm_sel    int // approval-card button (0=yes, 1=always, 2=no)
 	modal       Modal
 	has_modal   bool
 	// model picker items (parallel to modal.lines when tag == 'model')
@@ -189,13 +209,19 @@ mut:
 	input_y0     int // 0-based top visible input row
 	input_rows   int // visible input rows drawn
 	input_scroll int // first visible visual row (for >max_input_vis)
-	git_branch   string
+	// drawn input box geometry (narrow + centered on empty sessions,
+	// full-width once the session has content; 0 = unset/headless)
+	input_bx   int
+	input_bw   int
+	git_branch string
 	// last drawn transcript rows + view (for selection mapping)
 	drawn     []string
 	tview_h   int
 	tview_top int
 	// tool head hitboxes (drawn-line ranges) for expand/collapse on click
 	tool_heads []ToolHead
+	// approval-card button hitboxes (rebuilt every draw while pending)
+	perm_hits []PermHit
 	// toast notification (top-right overlay, auto-expires by frame)
 	toast_msg   string
 	toast_until int

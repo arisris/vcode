@@ -19,6 +19,20 @@ fn frame(x voidptr) {
 	app.draw()
 }
 
+// empty_center_y returns the top-border row for the input box when the
+// session is still empty: vertically centered between the header (row 0)
+// and the footer (row h-1). Falls back to the bottom layout when the
+// terminal is too short to center.
+fn empty_center_y(h int, input_h int) int {
+	avail_top := 1
+	avail_bottom := h - 2 // footer lives at h-1
+	avail_h := avail_bottom - avail_top + 1
+	if avail_h <= 0 || avail_h < input_h {
+		return h - 1 - input_h
+	}
+	return avail_top + (avail_h - input_h) / 2
+}
+
 fn (mut app App) draw() {
 	mut ctx := app.ctx
 	w := ctx.window_width
@@ -28,6 +42,7 @@ fn (mut app App) draw() {
 	}
 	ctx.clear()
 	app.tab_hits = []TabHit{}
+	app.perm_hits = []PermHit{}
 	// header: session tabs only (no right-side text, no bottom border).
 	// Inactive tabs are plain titles; the active tab is a tight pill
 	// (state mark + title + cross) on a background block. No separators.
@@ -117,10 +132,37 @@ fn (mut app App) draw() {
 	}
 	// completion popup window: at most pop_n rows, scrolled to selection
 	// NOTE: popup is a true floating overlay — input stays fixed at the
-	// bottom, popup draws over the transcript area.
-	pending_h := if app.has_pending { 4 } else { 0 }
+	// bottom once the session has content; on a fresh/empty session the
+	// input itself is vertically centered.
+	// approval card: dynamic height (top + tool + detail rows + buttons
+	// + bottom). pending_h reserves exactly that so the input box below
+	// never shifts while the card is open.
+	mut perm_drows := []string{}
+	mut pending_h := 0
+	if app.has_pending {
+		mut inner := w - 6
+		if inner < 8 {
+			inner = 8
+		}
+		perm_drows = perm_detail_rows(app.pending.detail, inner)
+		pending_h = perm_card_h(perm_drows.len)
+	}
+	// empty session (no transcript yet): narrow centered box; otherwise full width.
+	empty_now := app.transcript.len == 0 && app.streaming == '' && !app.busy
+		&& !app.has_pending && app.open_tool < 0
+	mut bx := 1
+	mut bw := w - 2
+	if empty_now {
+		bw = empty_box_w(w)
+		bx = empty_box_x(w, bw)
+	}
+	app.input_bx = bx
+	app.input_bw = bw
 	// multiline input: wrap, grow upward (max_input_vis), scroll the rest.
-	vis_w := input_wrap_w(w)
+	mut vis_w := if empty_now { bw - 5 } else { input_wrap_w(w) }
+	if vis_w < 8 {
+		vis_w = 8
+	}
 	vis_all := input_visuals(app.input, vis_w)
 	total_vis := vis_all.len
 	cur_vis, cur_col := cursor_to_visual(app.input, app.cursor, vis_w)
@@ -148,7 +190,7 @@ fn (mut app App) draw() {
 	// The input border is always drawn identically. The popup is an
 	// open-bottom box: top + sides only, its content sits directly on
 	// the input border — one shared line, no double line, no padding.
-	y_div := 1 + view_h + if app.has_pending { 2 } else { 0 }
+	mut y_div := 1 + view_h + if app.has_pending { pending_h } else { 0 }
 	if pop_ids.len > 0 {
 		mut max_n := y_div - 1 - 1
 		if max_n < 1 {
@@ -165,7 +207,7 @@ fn (mut app App) draw() {
 			pop_off = app.comp_sel
 		}
 	}
-	comp_h := if pop_ids.len > 0 { pop_n + 1 } else { 0 }
+	mut comp_h := if pop_ids.len > 0 { pop_n + 1 } else { 0 }
 	mut lines := []string{}
 	mut colors := []ui.Color{}
 	app.tool_heads = []ToolHead{}
@@ -224,6 +266,42 @@ fn (mut app App) draw() {
 		lines << spin_frames[app.spin % spin_frames.len] + ' ' + app.status
 		colors << c_dim
 	}
+	// empty session: center the input vertically instead of pinning it
+	// to the bottom. The transcript is empty so there is nothing to scroll;
+	// the welcome brand + input float in the middle of the screen.
+	mut is_empty := lines.len == 0 && !app.has_pending
+	if is_empty {
+		y_div = empty_center_y(h, input_h)
+		if y_div < 1 {
+			y_div = 1
+		}
+		if y_div + input_h > h - 1 {
+			y_div = h - 1 - input_h
+		}
+		if y_div < 1 {
+			y_div = 1
+		}
+		if pop_ids.len > 0 {
+			mut max_n := y_div - 2
+			if max_n < 1 {
+				max_n = 1
+			}
+			if max_n > pop_ids.len {
+				max_n = pop_ids.len
+			}
+			pop_n = max_n
+			if app.comp_sel >= pop_off + pop_n {
+				pop_off = app.comp_sel - pop_n + 1
+			}
+			if app.comp_sel < pop_off {
+				pop_off = app.comp_sel
+			}
+			comp_h = pop_n + 1
+		}
+		view_h = 0
+		app.view_top = 0
+		app.follow = true
+	}
 	if app.follow {
 		app.view_top = lines.len - view_h
 	}
@@ -258,26 +336,170 @@ fn (mut app App) draw() {
 	app.drawn = lines
 	app.tview_h = view_h
 	app.tview_top = app.view_top
-	mut y := 1 + view_h
-	// permission box
-	if app.has_pending {
-		ctx.set_color(c_tool)
-		app.text(2, y, 'Allow `${app.pending.tool}`?  [y]es  [a]lways  [n]o')
-		app.text(2, y + 1, app.pending.detail)
-		ctx.reset()
-		y += 2
+	mut y := if is_empty { y_div } else { 1 + view_h }
+	// empty-state brand: ASCII logo + subtitle, centered above the input
+	// (hidden while the completion popup floats there so they never overlap).
+	// The logo is centered as one left-aligned block: every line is padded
+	// to the widest line first, so per-line centering can never shear it.
+	if is_empty && pop_ids.len == 0 {
+		srs := empty_sub.runes()
+		mut sx := (w - srs.len) / 2
+		if sx < 1 {
+			sx = 1
+		}
+		mut logo_w := 0
+		for lline in logo_lines {
+			lr := lline.runes().len
+			if lr > logo_w {
+				logo_w = lr
+			}
+		}
+		logo_top := y - 2 - logo_lines.len
+		if logo_top >= 1 && logo_w > 0 && logo_w <= w - 2 {
+			mut lx := (w - logo_w) / 2
+			if lx < 1 {
+				lx = 1
+			}
+			for li, lline in logo_lines {
+				lrs := lline.runes()
+				padded := if lrs.len < logo_w {
+					lline + ' '.repeat(logo_w - lrs.len)
+				} else {
+					lline
+				}
+				ctx.reset()
+				ctx.bold()
+				ctx.set_color(c_bright)
+				app.text(lx, logo_top + li, padded)
+				ctx.reset()
+			}
+		}
+		if y - 2 >= 1 && sx + srs.len <= w - 1 {
+			ctx.set_color(c_dim)
+			app.text(sx, y - 2, empty_sub)
+			ctx.reset()
+		}
 	}
-	// completion popup (slash commands or @mention files; full-width,
-	// open bottom: the static input border closes it — single line,
-	// no gap, no padding)
+	// approval card: warning frame, tool name, wrapped detail, and three
+	// selectable buttons (arrows/tab + enter, y/a/n shortcuts, or click).
+	// ASCII-only labels so rune count always equals hitbox width.
+	if app.has_pending {
+		x0 := 1
+		cw := w - 2
+		iw := cw - 4
+		title := '? Approval'
+		mut dash_n := cw - 5 - title.runes().len
+		if dash_n < 1 {
+			dash_n = 1
+		}
+		ctx.set_color(c_tool)
+		ctx.bold()
+		app.text(x0, y, '╭─ ${title} ' + '─'.repeat(dash_n) + '╮')
+		ctx.reset()
+		// tool row: Allow <tool> ?
+		pre := 'Allow '
+		post := ' ?'
+		mut max_tl := iw - pre.runes().len - post.runes().len
+		if max_tl < 2 {
+			max_tl = 2
+		}
+		mut tname := app.pending.tool
+		trs := tname.runes()
+		if trs.len > max_tl {
+			tname = trs[..max_tl - 1].string() + '…'
+		}
+		mut tfill := iw - pre.runes().len - tname.runes().len - post.runes().len
+		if tfill < 0 {
+			tfill = 0
+		}
+		ctx.set_color(c_tool)
+		app.text(x0, y + 1, '│')
+		app.text(x0 + cw - 1, y + 1, '│')
+		ctx.set_color(c_dim)
+		app.text(x0 + 2, y + 1, pre)
+		ctx.reset()
+		ctx.bold()
+		ctx.set_color(c_bright)
+		app.text(x0 + 2 + pre.runes().len, y + 1, tname)
+		ctx.reset()
+		ctx.set_color(c_dim)
+		app.text(x0 + 2 + pre.runes().len + tname.runes().len, y + 1, post + ' '.repeat(tfill) + ' │')
+		ctx.reset()
+		// detail rows (wrapped, capped by perm_detail_rows)
+		for i, ln in perm_drows {
+			lrs := ln.runes()
+			cell := if lrs.len < iw {
+				ln + ' '.repeat(iw - lrs.len)
+			} else if lrs.len > iw {
+				lrs[..iw].string()
+			} else {
+				ln
+			}
+			ctx.set_color(c_tool)
+			app.text(x0, y + 2 + i, '│')
+			app.text(x0 + cw - 1, y + 2 + i, '│')
+			ctx.set_color(c_dim)
+			app.text(x0 + 2, y + 2 + i, cell)
+			ctx.reset()
+		}
+		// button row: full labels when they fit, compact [y]/[a]/[n] else
+		by := y + 2 + perm_drows.len
+		ctx.set_color(c_tool)
+		app.text(x0, by, '│')
+		app.text(x0 + cw - 1, by, '│')
+		mut labels := perm_labels.clone()
+		if iw < 32 {
+			labels = ['y', 'a', 'n']
+		}
+		mut bxx := x0 + 2
+		for i, lb in labels {
+			cell := '[${lb}]'
+			clen := cell.runes().len
+			if bxx + clen > x0 + cw - 1 {
+				break
+			}
+			if app.perm_sel == i {
+				ctx.bold()
+				if perm_actions[i] == 'deny' {
+					ctx.set_color(c_err)
+				} else {
+					ctx.set_color(c_user)
+				}
+				ctx.set_bg_color(c_tab_bg)
+			} else {
+				ctx.reset()
+				ctx.set_color(c_dim)
+			}
+			app.text(bxx, by, cell)
+			app.perm_hits << PermHit{ x0: bxx, x1: bxx + clen, y: by, action: perm_actions[i] }
+			ctx.reset()
+			bxx += clen + 2
+		}
+		hint := 'arrows select, enter ok'
+		hrs := hint.runes()
+		if bxx + hrs.len <= x0 + cw - 1 {
+			ctx.set_color(c_dim)
+			app.text(x0 + cw - 1 - hrs.len, by, hint)
+			ctx.reset()
+		}
+		ctx.set_color(c_tool)
+		app.text(x0, by + 1, '╰' + '─'.repeat(cw - 2) + '╯')
+		ctx.reset()
+		y += pending_h
+	}
+	// completion popup (slash commands or @mention files; same width as
+	// the input box, open bottom: the static input border closes it —
+	// single line, no gap, no padding)
 	if pop_ids.len > 0 {
-		mut iw := w - 6
+		px := if is_empty { bx } else { 1 }
+		pw := if is_empty { bw } else { w - 2 }
+		mut iw := pw - 4
 		if iw < 10 {
 			iw = 10
 		}
 		top := y - comp_h
 		ctx.set_color(c_dim)
-		app.text(1, top, '┌' + '─'.repeat(w - 4) + '┐')
+		app.text(px, top, '┌' + '─'.repeat(pw - 2) + '┐')
 		for i in 0 .. pop_n {
 			mi := pop_ids[pop_off + i]
 			row := if pop_is_mention {
@@ -298,26 +520,29 @@ fn (mut app App) draw() {
 			} else {
 				ctx.set_color(c_dim)
 			}
-			app.text(1, top + 1 + i, '│ ${cell} │')
+			app.text(px, top + 1 + i, '│ ${cell} │')
 		}
 		ctx.reset()
 	}
-	// input box (rounded, opencode-style; grows upward, max max_input_vis rows)
+	// input box (rounded, opencode-style; grows upward, max max_input_vis rows;
+	// narrow + centered on empty sessions, full-width once there is content)
 	prompt := if app.busy { '· ' } else { '' }
+	br := bx + bw - 1
+	itx := bx + 2
 	app.input_y0 = y + 1
 	app.input_rows = vis_count
 	app.input_y = app.input_y0 + (cur_vis - app.input_scroll)
-	app.input_x0 = 3 + prompt.runes().len
+	app.input_x0 = itx + prompt.runes().len
 	ctx.set_color(c_dim)
-	app.text(1, y, '╭' + '─'.repeat(w - 4) + '╮')
+	app.text(bx, y, '╭' + '─'.repeat(bw - 2) + '╮')
 	for i in 0 .. vis_count {
-		app.text(1, y + 1 + i, '│')
-		app.text(w - 2, y + 1 + i, '│')
+		app.text(bx, y + 1 + i, '│')
+		app.text(br, y + 1 + i, '│')
 	}
 	arow := y + 1 + vis_count
-	app.text(1, arow, '│')
-	app.text(w - 2, arow, '│')
-	app.text(1, arow + 1, '╰' + '─'.repeat(w - 4) + '╯')
+	app.text(bx, arow, '│')
+	app.text(br, arow, '│')
+	app.text(bx, arow + 1, '╰' + '─'.repeat(bw - 2) + '╯')
 	ctx.reset()
 	// input rows (prompt on first visual row, indent on continuations)
 	mut sa := -1
@@ -358,23 +583,23 @@ fn (mut app App) draw() {
 				pre := prefix + vrs[..lo].string()
 				mid := vrs[lo..hi].string()
 				post := if hi < vrs.len { vrs[hi..].string() } else { '' }
-				app.text(3, row_y, pre)
+				app.text(itx, row_y, pre)
 				ctx.reset()
 				ctx.set_color(c_sel_fg)
 				ctx.set_bg_color(c_sel_bg)
-				app.text(3 + pre.runes().len, row_y, mid)
+				app.text(itx + pre.runes().len, row_y, mid)
 				ctx.reset()
 				ctx.bold()
 				if post != '' {
-					app.text(3 + pre.runes().len + mid.runes().len, row_y, post)
+					app.text(itx + pre.runes().len + mid.runes().len, row_y, post)
 				}
 				continue
 			}
 		}
 		// @mentions draw in c_mention; the rest in the default input color.
 		// (mouse selection above takes precedence while it overlaps a row)
-		app.text(3, row_y, prefix)
-		mut mx := 3 + prefix.runes().len
+		app.text(itx, row_y, prefix)
+		mut mx := itx + prefix.runes().len
 		mut ri := 0
 		for sp in mspans {
 			if sp.end <= v.start || sp.start >= v.end {
@@ -411,14 +636,14 @@ fn (mut app App) draw() {
 	// agent row: active agent name + model
 	ctx.bold()
 	ctx.set_color(c_head)
-	app.text(3, arow, app.ag.agent_id)
+	app.text(itx, arow, app.ag.agent_id)
 	ctx.reset()
 	ctx.set_color(c_dim)
 	arow_info := '  ${app.cfg.model} · ${app.cfg.api}'
-	app.text(3 + app.ag.agent_id.runes().len, arow, arow_info)
+	app.text(itx + app.ag.agent_id.runes().len, arow, arow_info)
 	ctx.reset()
 	ctx.set_color(c_dim)
-	app.text(1, arow + 1, '╰' + '─'.repeat(w - 4) + '╯')
+	app.text(bx, arow + 1, '╰' + '─'.repeat(bw - 2) + '╯')
 	ctx.reset()
 	// footer (replaces the old status bar): cwd:branch left, usage right.
 	// transient status takes the left slot while it is not 'ready'.
@@ -500,6 +725,9 @@ fn (mut app App) draw() {
 		if mw < hint.runes().len + 6 {
 			mw = hint.runes().len + 6
 		}
+		if mw > modal_max_w {
+			mw = modal_max_w
+		}
 		if mw > w - 2 {
 			mw = w - 2
 		}
@@ -525,11 +753,16 @@ fn (mut app App) draw() {
 		mh := vis.len + 4
 		x0 := (w - mw) / 2
 		y0 := (h - mh) / 2
+		// opaque panel: every row carries c_modal_bg so whatever is behind
+		// (centered input box, transcript) is fully covered. ctx.reset()
+		// clears the bg, so it is re-set after every reset in this block.
 		ctx.set_color(c_dim)
+		ctx.set_bg_color(c_modal_bg)
 		app.text(x0, y0, '┌' + '─'.repeat(mw - 2) + '┐')
 		ctx.reset()
 		ctx.bold()
 		ctx.set_color(c_head)
+		ctx.set_bg_color(c_modal_bg)
 		trs := app.modal.title.runes()
 		tcell := if trs.len > iw {
 			trs[..iw].string()
@@ -545,12 +778,14 @@ fn (mut app App) draw() {
 			} else {
 				ctx.set_color(c_dim)
 			}
+			ctx.set_bg_color(c_modal_bg)
 			rs := ln.runes()
 			cell := if rs.len > iw { rs[..iw].string() } else { ln + ' '.repeat(iw - rs.len) }
 			app.text(x0, y0 + 2 + i, '│ ${cell} │')
 		}
 		ctx.reset()
 		ctx.set_color(c_dim)
+		ctx.set_bg_color(c_modal_bg)
 		hrs := hint.runes()
 		hcell := if hrs.len > iw { hrs[..iw].string() } else { hint + ' '.repeat(iw - hrs.len) }
 		app.text(x0, y0 + 2 + vis.len, '│ ${hcell} │')
@@ -558,7 +793,7 @@ fn (mut app App) draw() {
 		ctx.reset()
 	}
 	// cursor (multiline: col within its visual row)
-	ccx := 3 + prompt.runes().len + cur_col
+	ccx := itx + prompt.runes().len + cur_col
 	ccy := app.input_y0 + (cur_vis - app.input_scroll)
 	ctx.set_cursor_position(ccx + 1, ccy + 1)
 	ctx.flush()

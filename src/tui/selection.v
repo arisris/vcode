@@ -153,10 +153,17 @@ fn (app &App) term_w() int {
 // input_rune_at_xy maps 0-based box coords to a whole-input rune idx.
 fn (app &App) input_rune_at_xy(x int, y int) (int, bool) {
 	if app.input_rows > 0 {
-		if y < app.input_y0 || y >= app.input_y0 + app.input_rows || x < 3 {
+		mut base := 3
+		mut off := 3 + 2
+		mut vw := input_wrap_w(app.term_w())
+		if app.input_bw > 0 {
+			base = app.input_bx + 2
+			off = app.input_bx + 4
+			vw = app.input_vw()
+		}
+		if y < app.input_y0 || y >= app.input_y0 + app.input_rows || x < base {
 			return 0, false
 		}
-		vw := input_wrap_w(app.term_w())
 		vis := input_visuals(app.input, vw)
 		mut vr := app.input_scroll + (y - app.input_y0)
 		if vr < 0 {
@@ -170,7 +177,7 @@ fn (app &App) input_rune_at_xy(x int, y int) (int, bool) {
 		}
 		v := vis[vr]
 		maxc := v.end - v.start
-		mut col := x - (3 + 2)
+		mut col := x - off
 		if col < 0 {
 			col = 0
 		}
@@ -205,7 +212,7 @@ fn (mut app App) handle_click(x int, y int) {
 		if h.idx == -1 {
 			// '+' new-session button (same guards as /new)
 			if app.has_pending {
-				app.status = 'answer the pending approval first (y/a/n)'
+				app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 			} else if !app.has_modal {
 				app.save_current()
 				app.active = app.new_session()
@@ -290,7 +297,7 @@ fn (mut app App) drag_select(x int, y int) {
 				return
 			}
 			// x left of the box: snap to row start/end
-			vw := input_wrap_w(app.term_w())
+			vw := app.input_vw()
 			vis := input_visuals(app.input, vw)
 			mut vr := app.input_scroll + (yy - app.input_y0)
 			if vr < 0 {
@@ -299,8 +306,9 @@ fn (mut app App) drag_select(x int, y int) {
 			if vr >= vis.len {
 				vr = vis.len - 1
 			}
+			base := if app.input_bw > 0 { app.input_bx + 2 } else { 3 }
 			if vr >= 0 && vr < vis.len {
-				if x < 3 {
+				if x < base {
 					app.isel_b = vis[vr].start
 				} else {
 					app.isel_b = vis[vr].end

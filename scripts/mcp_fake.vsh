@@ -1,11 +1,11 @@
+#!/usr/bin/env -S v run
+
 // Fake MCP server for vcode offline tests (no network needed).
 //
 // stdio mode (default): speaks JSON-RPC 2.0 over stdin/stdout, one message
 // per line: initialize / notifications/* / tools/list / tools/call.
-// remote mode: `mcp_fake --remote PORT` serves the same methods as plain
-// JSON-RPC over HTTP POST /mcp (Streamable-HTTP-compatible subset).
-module main
-
+// remote mode: `v run scripts/mcp_fake.vsh --remote PORT` serves the same methods
+// as plain JSON-RPC over HTTP POST /mcp (Streamable-HTTP-compatible subset).
 import json2
 import net.http
 import os
@@ -149,15 +149,13 @@ fn run_remote(port int) {
 	s.listen_and_serve()
 }
 
-fn main() {
-	if os.args.len > 1 && os.args[1] == '--remote' {
-		port := if os.args.len > 2 { os.args[2].int() } else { 8475 }
-		if port <= 0 || port > 65535 {
-			eprintln('invalid port')
-			exit(1)
-		}
-		run_remote(port)
-		return
+if os.args.len > 1 && os.args[1] == '--remote' {
+	port := if os.args.len > 2 { os.args[2].int() } else { 8475 }
+	if port <= 0 || port > 65535 {
+		eprintln('invalid port')
+		exit(1)
 	}
+	run_remote(port)
+} else {
 	run_stdio()
 }

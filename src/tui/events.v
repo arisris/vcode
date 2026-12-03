@@ -16,6 +16,8 @@ fn on_event(e &ui.Event, x voidptr) {
 		app.hover_y = e.y - 1
 		if e.button == .left && !app.has_modal && !app.has_pending {
 			app.handle_click(e.x - 1, e.y - 1)
+		} else if e.button == .left && !app.has_modal && app.has_pending {
+			app.click_perm(e.x - 1, e.y - 1)
 		} else if e.button == .right && !app.has_modal && !app.has_pending {
 			app.copy_selection()
 		}
@@ -52,6 +54,29 @@ fn on_event(e &ui.Event, x voidptr) {
 		return
 	}
 	if app.has_pending {
+		// arrows/tab move between Yes/Always/No, enter confirms, and the
+		// classic y/a/n shortcuts + esc (deny) keep working.
+		match e.code {
+			.left {
+				app.perm_sel = (app.perm_sel + 2) % 3
+				app.sessions[app.active].perm_sel = app.perm_sel
+				return
+			}
+			.right, .tab {
+				app.perm_sel = (app.perm_sel + 1) % 3
+				app.sessions[app.active].perm_sel = app.perm_sel
+				return
+			}
+			.enter, .space {
+				app.reply(perm_reply(app.perm_sel))
+				return
+			}
+			.escape {
+				app.reply('deny')
+				return
+			}
+			else {}
+		}
 		ch := if e.utf8 != '' { e.utf8 } else { e.ascii.ascii_str() }
 		match ch.to_lower() {
 			'y' {
@@ -64,9 +89,6 @@ fn on_event(e &ui.Event, x voidptr) {
 				app.reply('deny')
 			}
 			else {}
-		}
-		if e.code == .escape {
-			app.reply('deny')
 		}
 		return
 	}
@@ -140,6 +162,19 @@ fn on_event(e &ui.Event, x voidptr) {
 						app.modal.sel = 0
 					} else {
 						app.modal.sel = (app.modal.sel + 1) % app.modal.lines.len
+					}
+					return
+				}
+				.left {
+					// /perms: cycle the selected tool allow -> ask -> deny
+					if app.modal.tag == 'perms' {
+						app.perm_cycle(-1)
+					}
+					return
+				}
+				.right {
+					if app.modal.tag == 'perms' {
+						app.perm_cycle(1)
 					}
 					return
 				}
@@ -242,7 +277,7 @@ fn on_event(e &ui.Event, x voidptr) {
 			app.cursor = b
 		}
 		.up {
-			vw := input_wrap_w(app.term_w())
+			vw := app.input_vw()
 			if input_visuals(app.input, vw).len > 1 && app.move_cursor_vert(true, vw) {
 				return
 			}
@@ -263,7 +298,7 @@ fn on_event(e &ui.Event, x voidptr) {
 			}
 		}
 		.down {
-			vw := input_wrap_w(app.term_w())
+			vw := app.input_vw()
 			if input_visuals(app.input, vw).len > 1 && app.move_cursor_vert(false, vw) {
 				return
 			}

@@ -29,7 +29,9 @@ fn usage() {
 		'  -V, --version       version\n' +
 		'\n' +
 		'config: ~/.config/vcode/vcode.json, env VCODE_API_KEY / OPENAI_API_KEY,\n' +
-		'  VCODE_BASE_URL, VCODE_MODEL, VCODE_API')
+		'  VCODE_BASE_URL, VCODE_MODEL, VCODE_API\n' +
+		'permissions (allow | ask | deny) live in vcode.json perms.* —\n' +
+		'  safe tools (read/glob/grep/list) default allow, or run /perms in the TUI')
 }
 
 fn worker(ag agent.Agent, prompt string) {

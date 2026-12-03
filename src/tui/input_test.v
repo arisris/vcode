@@ -136,3 +136,51 @@ fn test_cmd_matches_mcp_between_help_and_model() {
 	}
 	assert names == ['/mcp', '/model']
 }
+
+fn test_empty_box_geometry() {
+	assert empty_box_w(200) == 72
+	assert empty_box_w(100) == 72
+	assert empty_box_w(40) == 38
+	assert empty_box_w(8) == 10
+	assert empty_box_x(100, 72) == 14
+	assert empty_box_x(40, 38) == 1
+	// narrow box wraps tighter than full width
+	mut app := &App{}
+	app.input_bw = 72
+	assert app.input_vw() == 67
+	app.input_bw = 0
+	assert app.input_vw() == input_wrap_w(80)
+}
+
+fn test_logo_lines_ascii_width() {
+	assert logo_lines.len == 5
+	for ln in logo_lines {
+		for ch in ln.runes() {
+			// pure ASCII only: unambiguously single-cell on every
+			// terminal (no block/ambiguous-width chars that can shear)
+			assert int(ch) >= 32 && int(ch) < 127
+		}
+		assert ln.runes().len <= 32
+	}
+	mut lw := 0
+	for ln in logo_lines {
+		if ln.runes().len > lw {
+			lw = ln.runes().len
+		}
+	}
+	// block-centering pads every line to the widest, so the art
+	// can never shear from per-line centering
+	for ln in logo_lines {
+		padded := if ln.runes().len < lw { ln + ' '.repeat(lw - ln.runes().len) } else { ln }
+		assert padded.runes().len == lw
+	}
+}
+
+fn test_empty_sub_ascii_centered() {
+	// the subtitle is screen-centered under the logo: it must stay pure
+	// ASCII (rune count == cell width) or it drifts off the logo axis
+	for ch in empty_sub.runes() {
+		assert int(ch) >= 32 && int(ch) < 127
+	}
+	assert empty_sub == 'New Session - type to begin'
+}
