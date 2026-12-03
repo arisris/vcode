@@ -138,6 +138,28 @@ fn test_diagnose_broken_and_clean_file() {
 	os.rm(good) or {}
 }
 
+fn test_diagnose_kind_test() {
+	// Same vtmp quirk as above: fixtures must live under temp_dir(), and
+	// the target is a single small _test.v file so `v test` stays fast.
+	d := os.join_path(os.temp_dir(), 'vcode_diag_test')
+	os.mkdir_all(d) or {}
+	pass := os.join_path(d, 'mini_pass_test.v')
+	os.write_file(pass, 'fn test_mini_pass() {\n\tassert 1 + 1 == 2\n}\n') or {}
+	rp := execute('diagnose', '{"target":"${pass}","kind":"test"}')
+	assert !rp.is_error
+	assert rp.output.contains('exit=0')
+	fail := os.join_path(d, 'mini_fail_test.v')
+	os.write_file(fail, 'fn test_mini_fail() {\n\tassert 1 + 1 == 3\n}\n') or {}
+	rf := execute('diagnose', '{"target":"${fail}","kind":"test"}')
+	assert rf.is_error
+	assert rf.output.contains('exit=')
+	// `check` is a documented vet alias: it also passes on valid code.
+	rc := execute('diagnose', '{"target":"${pass}","kind":"check"}')
+	assert !rc.is_error
+	os.rm(pass) or {}
+	os.rm(fail) or {}
+}
+
 fn test_rule_arg_mapping() {
 	assert rule_arg('bash', '{"command":"git status"}') == 'git status'
 	assert rule_arg('edit', '{"path":"src/a.v","old_string":"x","new_string":"y"}') == 'src/a.v'
