@@ -2,6 +2,7 @@ module main
 
 import agent
 import config
+import mcp
 import os
 import tools
 import tui
@@ -57,6 +58,12 @@ fn main() {
 				for t in tools.definitions() {
 					println('${t.name}: ${t.description}')
 				}
+				mut reg := mcp.new_registry()
+				reg.start_all(cfg)
+				for t in reg.tool_snapshot() {
+					println('${reg.display_of(t.name)}: ${t.description}')
+				}
+				reg.stop_all()
 				return
 			}
 			'-p', '--prompt' {
@@ -138,7 +145,10 @@ fn main() {
 fn run_print(mut cfg config.Config, prompt string) {
 	evch := chan agent.UiEvent{cap: 512}
 	replych := chan string{cap: 8}
+	mut reg := mcp.new_registry()
+	reg.start_all(cfg)
 	mut ag := agent.new_agent_for(cfg, evch, replych, cfg.agent, '', 0)
+	ag.bind_mcp(reg)
 	spawn worker(ag, prompt)
 	for {
 		ev := <-evch
@@ -184,4 +194,5 @@ fn run_print(mut cfg config.Config, prompt string) {
 			else {}
 		}
 	}
+	reg.stop_all()
 }

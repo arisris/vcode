@@ -1,5 +1,8 @@
 module agent
 
+import config
+import mcp
+
 fn test_builtin_agents_modes() {
 	assert get_agent('build').mode == 'primary'
 	assert get_agent('plan').mode == 'primary'
@@ -38,4 +41,33 @@ fn test_plan_and_explore_are_readonly() {
 
 fn test_unknown_agent_falls_back_to_build() {
 	assert get_agent('nope').id == 'build'
+}
+
+fn test_mcp_tools_visible_to_build_hidden_from_plan() {
+	evch := chan UiEvent{cap: 8}
+	replych := chan string{cap: 8}
+	mut reg := mcp.new_registry()
+	mut build := new_agent_for(config.Config{ timeout_s: 600, max_steps: 25 }, evch,
+		replych, 'build', '', 0)
+	build.bind_mcp(reg)
+	mut plan := new_agent_for(config.Config{ timeout_s: 600, max_steps: 25 }, evch,
+		replych, 'plan', '', 0)
+	plan.bind_mcp(reg)
+	// empty registry: no MCP defs for anyone, builtins still filtered
+	mut found := false
+	for t in build.tool_defs() {
+		if t.name.starts_with('mcp_') {
+			found = true
+		}
+	}
+	assert found == false
+	assert build.tool_defs().len == 8 // 7 tools + subagent
+	assert plan.tool_defs().len == 5 // readonly + subagent, no MCP
+	mut found_plan := false
+	for t in plan.tool_defs() {
+		if t.name.starts_with('mcp_') {
+			found_plan = true
+		}
+	}
+	assert found_plan == false
 }

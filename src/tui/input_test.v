@@ -1,0 +1,138 @@
+module tui
+
+fn test_input_visuals_basic() {
+	v := input_visuals('', 10)
+	assert v.len == 1 && v[0].text == '' && v[0].start == 0 && v[0].end == 0
+	v2 := input_visuals('ab\ncd', 10)
+	assert v2.len == 2
+	assert v2[0].text == 'ab' && v2[0].start == 0 && v2[0].end == 2
+	assert v2[1].text == 'cd' && v2[1].start == 3 && v2[1].end == 5
+	v3 := input_visuals('0123456789', 5)
+	assert v3.len == 2
+	assert v3[0].text == '01234' && v3[0].start == 0 && v3[0].end == 5
+	assert v3[1].text == '56789' && v3[1].start == 5 && v3[1].end == 10
+	v4 := input_visuals('ab\n', 10)
+	assert v4.len == 2 && v4[1].text == '' && v4[1].start == 3
+}
+
+fn test_cursor_visual_roundtrip() {
+	// single line wrap: byte offsets are ascii here
+	inp := '0123456789'
+	row, col := cursor_to_visual(inp, 0, 5)
+	assert row == 0 && col == 0
+	row2, col2 := cursor_to_visual(inp, 5, 5)
+	assert row2 == 1 && col2 == 0
+	row3, col3 := cursor_to_visual(inp, 10, 5)
+	assert row3 == 1 && col3 == 5
+	assert visual_to_rune(inp, 1, 0, 5) == 5
+	assert byte_at_rune_idx(inp, visual_to_rune(inp, 1, 5, 5)) == 10
+	// multiline: end of first line vs start of next
+	ml := 'ab\ncd'
+	r1, c1 := cursor_to_visual(ml, 2, 10)
+	assert r1 == 0 && c1 == 2
+	r2, c2 := cursor_to_visual(ml, 3, 10)
+	assert r2 == 1 && c2 == 0
+	assert visual_to_rune(ml, 0, 2, 10) == 2
+	assert visual_to_rune(ml, 1, 0, 10) == 3
+	// unicode roundtrip
+	u := 'héllo'
+	rb := byte_at_rune_idx(u, 2)
+	assert rune_idx_at_byte(u, rb) == 2
+	assert byte_at_rune_idx(u, 99) == u.len
+}
+
+fn test_ensure_input_scroll() {
+	assert ensure_input_scroll(0, 0, 3) == 0
+	assert ensure_input_scroll(0, 7, 8) == 0
+	assert ensure_input_scroll(0, 8, 9) == 1
+	assert ensure_input_scroll(5, 2, 20) == 2
+	assert ensure_input_scroll(0, 19, 20) == 12
+}
+
+fn test_input_selection() {
+	mut app := &App{}
+	app.input = 'hello world'
+	app.input_y = 10
+	app.input_y0 = 10
+	app.input_rows = 1
+	app.input_x0 = 5
+	app.handle_click(5 + 0, 10)
+	assert app.isel_active == true
+	assert app.sel_active == false
+	app.drag_select(5 + 5, 10)
+	assert app.input_selected_text() == 'hello'
+	// reversed: anchor at 5, drag back to 0
+	app.handle_click(5 + 5, 10)
+	app.drag_select(5 + 0, 10)
+	assert app.input_selected_text() == 'hello'
+	// clamp past end
+	app.handle_click(5 + 0, 10)
+	app.drag_select(5 + 99, 10)
+	assert app.input_selected_text() == 'hello world'
+	// Esc path clears both selections
+	app.sel_active = true
+	app.clear_selection()
+	assert app.isel_active == false && app.sel_active == false
+}
+
+fn test_input_multiline_select() {
+	mut app := &App{}
+	app.input = 'ab\ncd'
+	app.input_y0 = 10
+	app.input_y = 10
+	app.input_rows = 2
+	app.input_x0 = 5
+	app.input_scroll = 0
+	// click start of second line, drag to its end
+	app.handle_click(5 + 0, 11)
+	app.drag_select(5 + 2, 11)
+	assert app.input_selected_text() == 'cd'
+	// span across the newline
+	app.handle_click(5 + 1, 10)
+	app.drag_select(5 + 1, 11)
+	assert app.input_selected_text() == 'b\nc'
+}
+
+fn test_insert_text_and_vert_move() {
+	mut app := &App{}
+	app.insert_text('ab')
+	assert app.input == 'ab' && app.cursor == 2
+	app.cursor = 1
+	app.insert_newline()
+	assert app.input == 'a\nb' && app.cursor == 2
+	// cursor sits at start of line 2; up goes to start of line 1, down back
+	assert app.move_cursor_vert(true, 80) == true
+	assert app.cursor == 0
+	assert app.move_cursor_vert(false, 80) == true
+	assert app.cursor == 2
+	// paste with CRLF normalizes
+	app.input = ''
+	app.cursor = 0
+	app.insert_text('x\r\ny')
+	assert app.input == 'x\ny'
+	// line bounds
+	app.cursor = 1
+	a, b := app.line_bounds()
+	assert a == 0 && b == 1
+}
+
+fn test_cmd_list_ascending() {
+	for i in 1 .. cmd_list.len {
+		assert cmd_list[i - 1].name < cmd_list[i].name
+	}
+	// '/' alone lists every command in that order
+	mut app := &App{}
+	app.input = '/'
+	assert app.cmd_matches().len == cmd_list.len
+}
+
+fn test_cmd_matches_mcp_between_help_and_model() {
+	mut app := &App{}
+	app.input = '/m'
+	ms := app.cmd_matches()
+	mut names := []string{}
+	for i in ms {
+		names << cmd_list[i].name
+	}
+	assert names == ['/mcp', '/model']
+}

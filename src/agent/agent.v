@@ -2,6 +2,7 @@ module agent
 
 import config
 import llm
+import mcp
 import os
 import tools
 
@@ -30,6 +31,21 @@ pub mut:
 	agent_id     string // 'build' | 'plan' | 'explore' | 'general'
 	sid          string // owning session id for event routing
 	depth        int    // 0 = primary turn, 1 = subagent (no further nesting)
+	// MCP registry (shared across sessions) + per-agent snapshot.
+	// Snapshot avoids cross-thread reads of the registry on every turn;
+	// calls still go through the registry (serialized per server).
+	mcp         &mcp.Registry = unsafe { nil }
+	has_mcp     bool
+	mcp_tools   []llm.ToolDef
+	mcp_display map[string]string // wire -> `server.tool`
+}
+
+// bind_mcp attaches the shared MCP registry and snapshots its tool defs.
+pub fn (mut ag Agent) bind_mcp(reg &mcp.Registry) {
+	ag.mcp = reg
+	ag.has_mcp = true
+	ag.mcp_tools = reg.tool_snapshot()
+	ag.mcp_display = reg.display_map()
 }
 
 pub fn new_agent(cfg config.Config, evch chan UiEvent, replych chan string) Agent {
@@ -64,7 +80,15 @@ fn (ag &Agent) def() AgentDef {
 fn (ag &Agent) tool_defs() []llm.ToolDef {
 	d := ag.def()
 	can_spawn := ag.depth == 0 && is_primary(d.id)
-	return tools.definitions_for(can_spawn, d.tools)
+	mut base := tools.definitions_for(can_spawn, d.tools)
+	// MCP tools are hidden from read-only agents (plan/explore), same as
+	// write/edit/bash: empty allow-list means full access (build/general).
+	if ag.has_mcp && d.tools.len == 0 {
+		for t in ag.mcp_tools {
+			base << t
+		}
+	}
+	return base
 }
 
 fn (ag &Agent) sys_prompt() string {
@@ -149,6 +173,11 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 	if tc.name == 'subagent' {
 		return ag.run_subagent_tool(tc)
 	}
+	// MCP tools (wire or `server.tool` display form) route to the registry.
+	// They default to the ask policy like any unknown tool name.
+	if ag.has_mcp && ag.mcp.is_mcp_tool(tc.name) {
+		return ag.run_mcp_tool(tc)
+	}
 	if !tools.allows(ag.def().tools, tc.name) {
 		res := 'denied for agent ${ag.agent_id}: no ${tc.name} access'
 		ag.evch <- UiEvent{
@@ -222,6 +251,80 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 	return out
 }
 
+// run_mcp_tool executes an MCP tool through the shared registry with the
+// same approval flow as builtin tools (default ask). The UI shows the
+// `server.tool` display name; the wire name is what the model emitted.
+fn (mut ag Agent) run_mcp_tool(tc llm.ToolCall) string {
+	sid := ag.sid
+	display := ag.mcp_display[tc.name] or { tc.name }
+	ag.evch <- UiEvent{
+		kind:    'tool_args'
+		tool:    display
+		text:    preview(tc.arguments, 300)
+		call_id: tc.id
+		sid:     sid
+	}
+	policy := ag.cfg.policy_for(tc.name)
+	mut decision := tools.decide(policy)
+	if decision == .ask && ag.allow_always[tc.name] {
+		decision = .allow
+	}
+	if decision == .ask {
+		ag.evch <- UiEvent{
+			kind:    'approval_request'
+			tool:    display
+			detail:  preview(tc.arguments, 300)
+			call_id: tc.id
+			sid:     sid
+		}
+		reply := <-ag.replych
+		match reply {
+			'allow-always' {
+				ag.allow_always[tc.name] = true
+			}
+			'allow' {}
+			else {
+				res := 'denied by user'
+				ag.evch <- UiEvent{
+					kind:    'tool_result'
+					tool:    display
+					text:    res
+					detail:  'denied'
+					call_id: tc.id
+					sid:     sid
+				}
+				return res
+			}
+		}
+	} else if decision == .deny {
+		res := 'denied by policy (${policy})'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    display
+			text:    res
+			detail:  'denied'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
+	}
+	ag.evch <- UiEvent{ kind: 'status', text: 'running ${display}...', sid: sid }
+	out, is_err := ag.mcp.call_tool(tc.name, tc.arguments)
+	mut text := out
+	if is_err {
+		text = 'error: ' + out
+	}
+	ag.evch <- UiEvent{
+		kind:    'tool_result'
+		tool:    display
+		text:    preview(out, 500)
+		detail:  if is_err { 'failed' } else { 'ok' }
+		call_id: tc.id
+		sid:     sid
+	}
+	return text
+}
+
 // run_subagent_tool executes the `subagent` tool inline: a fresh child context
 // with the target's system prompt and allow-list, same LLM client and approval
 // channel. Child text/tool streams stay silent; only the summary returns.
@@ -269,6 +372,9 @@ fn (mut ag Agent) run_subagent_tool(tc llm.ToolCall) string {
 	ag.evch <- UiEvent{ kind: 'status', text: 'subagent ${target} running...', sid: sid }
 	mut child := new_agent_for(ag.cfg, ag.evch, ag.replych, target, sid, ag.depth + 1)
 	child.allow_always = ag.allow_always.clone()
+	if ag.has_mcp {
+		child.bind_mcp(ag.mcp)
+	}
 	defs := child.tool_defs()
 	mut hist := [llm.Message{ role: 'system', content: child.sys_prompt() },
 		llm.Message{ role: 'user', content: subprompt }]

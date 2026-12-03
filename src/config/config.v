@@ -15,18 +15,32 @@ pub mut:
 	list  string = 'allow'
 }
 
+// McpConf describes one MCP server. transport is 'local' (stdio child
+// process) or 'remote' (Streamable HTTP / SSE endpoint).
+pub struct McpConf {
+pub mut:
+	transport string = 'local'
+	command   []string
+	env       map[string]string
+	url       string
+	headers   map[string]string
+	enabled   bool = true
+	timeout_s int  = 30
+}
+
 pub struct Config {
 pub mut:
 	base_url string = 'https://api.openai.com/v1'
 	api_key  string
 	model    string = 'gpt-4o-mini'
 	// default primary agent id: 'build' | 'plan'
-	agent    string = 'build'
+	agent string = 'build'
 	// api wire: 'chat' | 'responses' | 'auto' (try responses, fall back to chat)
 	api       string = 'chat'
 	max_steps int    = 25
 	timeout_s int    = 600
 	perms     Permissions
+	mcp       map[string]McpConf
 }
 
 pub fn config_path() string {
@@ -108,6 +122,14 @@ pub fn load() Config {
 	}
 	if c.timeout_s <= 0 {
 		c.timeout_s = 600
+	}
+	for _, mut mc in c.mcp {
+		if mc.transport != 'remote' {
+			mc.transport = 'local'
+		}
+		if mc.timeout_s <= 0 {
+			mc.timeout_s = 30
+		}
 	}
 	return c
 }

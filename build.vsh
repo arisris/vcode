@@ -1,13 +1,15 @@
 #!/usr/bin/env -S v run
+
 // build.vsh — task runner for vcode (make-style, pure V, no other runtime).
 //
 //   v run build.vsh [task] [args]   or   ./build.vsh [task] [args] (chmod +x)
 //
 // tasks:
-//   build          dev binaries: ./bin/vcode + ./bin/fake_server (default)
+//   build          dev binaries: ./bin/vcode + ./bin/fake_server + ./bin/mcp_fake (default)
 //   prod           optimized + stripped binaries (for release)
-//   test           run all unit tests (tui, llm, tools)
+//   test           run all unit tests (tui, llm, tools, agent, config, mcp)
 //   e2e [mode]     offline end-to-end: fake server + `vcode -p` (mode: chat|responses)
+//   e2e-mcp        offline MCP end-to-end: local + remote fake servers + --list-tools
 //   clean          remove ./bin
 //   help           this message
 import os
@@ -15,6 +17,7 @@ import time
 
 const vbin = 'v'
 const e2e_port = '8473'
+const e2e_mcp_port = '8475'
 
 // run executes cmd via /bin/sh -c (needed for pipes, redirects, `&`).
 fn run(cmd string) string {
@@ -34,22 +37,24 @@ fn task_build() {
 	run('mkdir -p bin')
 	run('${vbin} -o bin/vcode ./src')
 	run('${vbin} -o bin/fake_server ./e2e')
+	run('${vbin} -o bin/mcp_fake ./e2e/mcp_fake')
 }
 
 fn task_prod() {
 	run('mkdir -p bin')
 	run('${vbin} -prod -o bin/vcode ./src')
 	run('${vbin} -prod -o bin/fake_server ./e2e')
+	run('${vbin} -prod -o bin/mcp_fake ./e2e/mcp_fake')
 	has_strip := os.exec(['/bin/sh', '-c', 'command -v strip'])
 	if has_strip.exit_code == 0 {
-		run('strip bin/vcode bin/fake_server')
+		run('strip bin/vcode bin/fake_server bin/mcp_fake')
 	} else {
 		println('(strip not found, skipping)')
 	}
 }
 
 fn task_test() {
-	run('${vbin} test src/tui/ src/llm/ src/tools/ src/agent/ src/config/')
+	run('${vbin} test src/tui/ src/llm/ src/tools/ src/agent/ src/config/ src/mcp/')
 }
 
 fn wait_for_port(port string) bool {
@@ -90,13 +95,63 @@ fn task_e2e(mode string) {
 	println('E2E PASSED (mode=${mode})')
 }
 
+// task_e2e_mcp verifies both MCP transports end to end: the fake server is
+// started in stdio (local) and HTTP (remote) form, then `vcode --list-tools`
+// runs with an isolated HOME whose vcode.json points at both. Both display
+// names (fake-local.echo_text, fake-remote.echo_text) must be listed.
+fn task_e2e_mcp() {
+	task_build()
+	os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
+	abs_fake := os.join_path(os.getwd(), 'bin/mcp_fake')
+	os.exec(['/bin/sh', '-c',
+		'./bin/mcp_fake --remote ${e2e_mcp_port} >/tmp/vcode_mcp_remote.log 2>&1 &'])
+	if !wait_for_port(e2e_mcp_port) {
+		eprintln('mcp fake remote server did not start; log:')
+		eprintln(os.read_file('/tmp/vcode_mcp_remote.log') or { '(no log)' })
+		exit(1)
+	}
+	tmp := os.join_path(os.vtmp_dir(), 'vcode_mcp_e2e')
+	os.exec(['/bin/sh', '-c', 'rm -rf ${tmp}'])
+	os.mkdir_all(os.join_path(tmp, '.config/vcode')) or {
+		eprintln('cannot create ${tmp}: ${err.msg()}')
+		exit(1)
+	}
+	conf := '{"mcp":{"fake-local":{"transport":"local","command":["${abs_fake}"],"enabled":true},"fake-remote":{"transport":"remote","url":"http://127.0.0.1:${e2e_mcp_port}/mcp","enabled":true}}}'
+	os.write_file(os.join_path(tmp, '.config/vcode/vcode.json'), conf) or {
+		eprintln('cannot write test config: ${err.msg()}')
+		exit(1)
+	}
+	cmd := 'HOME=${tmp} ./bin/vcode --list-tools 2>&1'
+	println('+ ${cmd}')
+	res := os.exec(['/bin/sh', '-c', cmd])
+	println(res.output)
+	if res.exit_code != 0 || !res.output.contains('fake-local.echo_text')
+		|| !res.output.contains('fake-remote.echo_text') {
+		os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
+		eprintln('E2E-MCP FAILED: expected both fake tools in --list-tools output')
+		exit(1)
+	}
+	// live tools/call round-trip through both transports
+	abs_bin := os.join_path(os.getwd(), 'bin/mcp_fake')
+	live_cmd := 'VCODE_MCP_FAKE_BIN=${abs_bin} VCODE_MCP_REMOTE_URL=http://127.0.0.1:${e2e_mcp_port}/mcp ${vbin} test src/mcp/ 2>&1'
+	println('+ ${live_cmd}')
+	live := os.exec(['/bin/sh', '-c', live_cmd])
+	println(live.output)
+	os.exec(['/bin/sh', '-c', 'pkill -x mcp_fake 2>/dev/null'])
+	if live.exit_code != 0 {
+		eprintln('E2E-MCP FAILED: live tools/call round-trip failed')
+		exit(1)
+	}
+	println('E2E-MCP PASSED (local + remote)')
+}
+
 fn task_clean() {
 	os.exec(['/bin/sh', '-c', 'rm -rf bin'])
 	println('cleaned')
 }
 
 fn usage() {
-	println('usage: v run build.vsh [build|prod|test|e2e [chat|responses]|clean|help]')
+	println('usage: v run build.vsh [build|prod|test|e2e [chat|responses]|e2e-mcp|clean|help]')
 }
 
 task := if os.args.len > 1 { os.args[1] } else { 'build' }
@@ -113,6 +168,9 @@ match task {
 	'e2e' {
 		mode := if os.args.len > 2 { os.args[2] } else { 'chat' }
 		task_e2e(mode)
+	}
+	'e2e-mcp' {
+		task_e2e_mcp()
 	}
 	'clean' {
 		task_clean()

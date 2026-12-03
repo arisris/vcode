@@ -1,0 +1,610 @@
+module tui
+
+import agent
+import llm
+import os
+
+// insert_text inserts s at the cursor (normalizes \r\n and \r to \n).
+fn (mut app App) insert_text(s string) {
+	if s == '' {
+		return
+	}
+	mut t := s.replace('\r\n', '\n').replace('\r', '\n')
+	if t == '' {
+		return
+	}
+	if app.cursor < 0 {
+		app.cursor = 0
+	}
+	if app.cursor > app.input.len {
+		app.cursor = app.input.len
+	}
+	app.input = app.input[..app.cursor] + t + app.input[app.cursor..]
+	app.cursor += t.len
+	app.comp_sel = 0
+}
+
+// insert_newline inserts a single '\n' at the cursor.
+fn (mut app App) insert_newline() {
+	app.insert_text('\n')
+}
+
+// move_cursor_vert moves the cursor one visual row up (up=true) or down.
+fn (mut app App) move_cursor_vert(up bool, vis_w int) bool {
+	vis := input_visuals(app.input, vis_w)
+	if vis.len <= 1 {
+		return false
+	}
+	row, col := cursor_to_visual(app.input, app.cursor, vis_w)
+	if up && row == 0 {
+		return false
+	}
+	if !up && row == vis.len - 1 {
+		return false
+	}
+	nr := if up { row - 1 } else { row + 1 }
+	app.cursor = byte_at_rune_idx(app.input, visual_to_rune(app.input, nr, col, vis_w))
+	return true
+}
+
+// line_bounds returns byte offsets for the logical line holding the cursor.
+fn (app &App) line_bounds() (int, int) {
+	mut s := app.cursor
+	if s > app.input.len {
+		s = app.input.len
+	}
+	mut a := s
+	for a > 0 && app.input[a - 1] != `\n` {
+		a = prev_rune_start(app.input, a)
+	}
+	mut b := s
+	for b < app.input.len && app.input[b] != `\n` {
+		b = next_rune_start(app.input, b)
+	}
+	return a, b
+}
+
+fn (mut app App) submit() {
+	text := app.input.trim_space()
+	if text == '' {
+		return
+	}
+	app.clear_selection()
+	// slash-commands always run (even mid-turn); normal messages wait.
+	if text.starts_with('/') {
+		app.input = ''
+		app.cursor = 0
+		app.comp_sel = 0
+		app.input_scroll = 0
+		app.run_command(text)
+		return
+	}
+	if app.any_pending() {
+		app.status = 'resolve the pending approval first (y/a/n)'
+		return
+	}
+	if app.busy {
+		app.status = 'busy — this tab is already running'
+		return
+	}
+	app.input = ''
+	app.cursor = 0
+	app.comp_sel = 0
+	app.input_scroll = 0
+	if app.active >= 0 && app.active < app.sessions.len && app.sessions[app.active].untitled {
+		first := text.split('\n')[0].trim_space()
+		r := first.runes()
+		t := if r.len > 24 { r[..24].string() + '…' } else { first }
+		app.sessions[app.active].title = if t == '' { 'New Session' } else { t }
+		app.sessions[app.active].untitled = false
+	}
+	app.transcript << Block{ kind: 'user', body: text }
+	app.busy = true
+	app.status = 'thinking...'
+	app.follow = true
+	app.sync_live_to_active()
+	// each turn owns its Agent copy seeded from this session (parallel-safe:
+	// workers never share mutable agent state, only the event/reply channels)
+	mut wag := agent.new_agent_for(app.cfg, app.evch, app.replych, app.ag.agent_id,
+		app.sessions[app.active].id, 0)
+	wag.history = app.ag.history.clone()
+	wag.allow_always = app.ag.allow_always.clone()
+	if app.has_mcp {
+		wag.bind_mcp(app.mcp)
+	}
+	spawn worker(wag, text)
+}
+
+fn (mut app App) run_command(cmd string) {
+	parts := cmd.split(' ')
+	match parts[0] {
+		'/quit', '/q', '/exit' {
+			app.quit()
+		}
+		'/clear' {
+			if app.busy || app.has_pending {
+				app.status = 'tab is busy — wait for the turn to finish'
+			} else {
+				app.transcript = []Block{}
+				app.streaming = ''
+				app.ag.history = []llm.Message{}
+				app.status = 'cleared'
+				app.sessions[app.active].just_done = false
+				app.sync_live_to_active()
+			}
+		}
+		'/help' {
+			app.open_modal('help — commands', [
+				'/agent      select agent (plan/build)',
+				'/clear      clear transcript + history',
+				'/exit       quit (also /q, /quit)',
+				'/help       show this help',
+				'/mcp        list MCP servers (enter toggle · r reconnect)',
+				'/model      select model',
+				'/new        new session tab (parallel agents)',
+				'/sessions   list sessions (enter switch · ctrl+d delete)',
+				'@/path       mention file (autocomplete · tab completes)',
+				'',
+				'keys',
+				'  enter send · shift+enter newline (alt+enter/ctrl+o too)',
+				'  up/down input line, else select or scroll',
+				'  shift+enter needs kitty keyboard:',
+				'    tmux: set -s extended-keys on (+ restart server)',
+				'  esc clear input / close popup · ctrl+c quit · ctrl+d exit',
+				'  ctrl+w close tab (header x is clickable)',
+				'  drag select text (transcript + input) · right-click copies',
+				'  click tool head (▸/▾) expands/collapses its result',
+				'  y allow · a always · n deny (permission prompt)',
+			])
+		}
+		'/sessions' {
+			app.save_current()
+			app.open_modal('sessions', app.session_lines())
+			app.modal.selectable = true
+			app.modal.tag = 'sessions'
+			app.modal.sel = app.active
+		}
+		'/new' {
+			if app.has_pending {
+				app.status = 'answer the pending approval first (y/a/n)'
+			} else {
+				app.save_current()
+				app.active = app.new_session()
+				app.load_active()
+			}
+		}
+		'/agent' {
+			items := agent.primary_agents()
+			app.agent_items = items.map(it.id)
+			mut lines := []string{}
+			for a in items {
+				if a.id == app.ag.agent_id {
+					lines << '● ${a.id} (current) — ${a.description}'
+				} else {
+					lines << '○ ${a.id} — ${a.description}'
+				}
+			}
+			app.open_modal('agent — select', lines)
+			app.modal.selectable = true
+			app.modal.tag = 'agent'
+			app.modal.sel = 0
+		}
+		'/mcp' {
+			if !app.has_mcp {
+				app.transcript << Block{ kind: 'error', body: 'mcp not initialized' }
+			} else {
+				app.mcp_names = app.mcp.server_names()
+				app.open_modal('mcp — servers (enter toggle · r reconnect)', app.mcp.status_lines())
+				app.modal.selectable = true
+				app.modal.tag = 'mcp'
+				app.modal.sel = 0
+			}
+		}
+		'/model' {
+			mut items := [app.cfg.model]
+			for m in known_models {
+				if m != app.cfg.model {
+					items << m
+				}
+			}
+			app.model_items = items
+			mut lines := []string{}
+			for m in items {
+				if m == app.cfg.model {
+					lines << '● ${m} (current)'
+				} else {
+					lines << '○ ${m}'
+				}
+			}
+			app.open_modal('model — select', lines)
+			app.modal.selectable = true
+			app.modal.tag = 'model'
+			app.modal.sel = 0
+		}
+		else {
+			app.transcript << Block{ kind: 'error', body: 'unknown command ${parts[0]} (try /help)' }
+		}
+	}
+	app.follow = true
+}
+
+// cmd_matches returns cmd_list indices matching the current input.
+// Only active for a partial '/cmd' token (no space, not an exact hit).
+// Single-line only: multiline input never shows the popup.
+// Aliases never list themselves: typing one matches its target.
+fn (app &App) cmd_matches() []int {
+	if !app.input.starts_with('/') || app.input.contains(' ') || app.input.contains('\n') {
+		return []
+	}
+	mut out := []int{}
+	for i, c in cmd_list {
+		if c.name.starts_with(app.input) && c.name != app.input {
+			out << i
+		}
+	}
+	for alias, target in cmd_aliases {
+		if alias.starts_with(app.input) && target != app.input {
+			for i, c in cmd_list {
+				if c.name == target && i !in out {
+					out << i
+				}
+			}
+		}
+	}
+	return out
+}
+
+// open_modal shows a centered dialog; close with esc/enter/q.
+fn (mut app App) open_modal(title string, lines []string) {
+	app.modal = Modal{ title: title, lines: lines }
+	app.has_modal = true
+}
+
+fn (mut app App) close_modal() {
+	app.has_modal = false
+}
+
+// apply_modal confirms a selectable modal (model/agent/sessions pickers).
+fn (mut app App) apply_modal() {
+	if !app.modal.selectable {
+		app.has_modal = false
+		return
+	}
+	if app.modal.tag == 'model' && app.model_items.len > 0 {
+		mut idx := app.modal.sel
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= app.model_items.len {
+			idx = app.model_items.len - 1
+		}
+		m := app.model_items[idx]
+		if m != app.cfg.model {
+			app.cfg.model = m
+			app.ag.cfg.model = m
+			app.ag.client.model = m
+			app.save_current()
+		}
+		app.status = 'model: ${m}'
+		app.follow = true
+		app.has_modal = false
+		return
+	}
+	if app.modal.tag == 'agent' && app.agent_items.len > 0 {
+		mut idx := app.modal.sel
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= app.agent_items.len {
+			idx = app.agent_items.len - 1
+		}
+		a := app.agent_items[idx]
+		if a != app.ag.agent_id {
+			if app.busy || app.has_pending {
+				app.status = 'tab is busy — wait for the turn to finish'
+				return
+			}
+			app.ag.agent_id = a
+			app.cfg.agent = a
+			app.save_current()
+		}
+		app.status = 'agent: ${a}'
+		app.follow = true
+		app.has_modal = false
+		return
+	}
+	if app.modal.tag == 'sessions' {
+		if app.switch_tab(app.modal.sel) {
+			app.has_modal = false
+		} else {
+			app.modal.lines = app.session_lines()
+		}
+		return
+	}
+	if app.modal.tag == 'mcp' {
+		// enter toggles the selected server and refreshes in place (stays open
+		// so several servers can be flipped without reopening /mcp)
+		if !app.has_mcp || app.mcp_names.len == 0 {
+			app.has_modal = false
+			return
+		}
+		mut idx := app.modal.sel
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= app.mcp_names.len {
+			idx = app.mcp_names.len - 1
+		}
+		name := app.mcp_names[idx]
+		app.status = app.mcp.set_enabled(name, !app.mcp.is_enabled(name), mut app.cfg)
+		app.mcp_names = app.mcp.server_names()
+		app.modal.lines = app.mcp.status_lines()
+		app.modal.sel = idx
+		if app.modal.sel >= app.modal.lines.len {
+			app.modal.sel = app.modal.lines.len - 1
+		}
+		if app.modal.sel < 0 {
+			app.modal.sel = 0
+		}
+		app.save_current()
+		return
+	}
+	app.has_modal = false
+}
+
+// mcp_reconnect restarts the selected server and refreshes the modal rows.
+fn (mut app App) mcp_reconnect() {
+	if !app.has_mcp || app.mcp_names.len == 0 {
+		return
+	}
+	mut idx := app.modal.sel
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= app.mcp_names.len {
+		idx = app.mcp_names.len - 1
+	}
+	name := app.mcp_names[idx]
+	app.status = app.mcp.reconnect(name)
+	app.mcp_names = app.mcp.server_names()
+	app.modal.lines = app.mcp.status_lines()
+	app.modal.sel = idx
+}
+
+// delete_marked_session removes the sessions-modal selection (ctrl+d).
+fn (mut app App) delete_marked_session() {
+	if app.modal.sel < 0 || app.modal.sel >= app.sessions.len {
+		return
+	}
+	app.close_tab_at(app.modal.sel)
+	app.modal.lines = app.session_lines()
+	if app.modal.sel >= app.sessions.len {
+		app.modal.sel = app.sessions.len - 1
+	}
+	if app.modal.sel < 0 {
+		app.modal.sel = 0
+	}
+}
+
+// accept_completion replaces the input with the selected match.
+fn (mut app App) accept_completion(ms []int) {
+	if ms.len == 0 {
+		return
+	}
+	idx := if app.comp_sel < ms.len { app.comp_sel } else { 0 }
+	app.input = cmd_list[ms[idx]].name
+	app.cursor = app.input.len
+	app.comp_sel = 0
+}
+
+// mention_matches returns ranked candidate indices for the active
+// @mention token, or empty when there is none. The slash popup takes
+// precedence (both can't be active: slash requires no space in input).
+// The cwd walk is cached per '@' position; typing only re-filters.
+fn (mut app App) mention_matches() ([]int, int, int) {
+	if app.input.starts_with('/') && !app.input.contains(' ') && !app.input.contains('\n') {
+		return []int{}, -1, -1
+	}
+	at, end, q, ok := mention_span(app.input, app.cursor)
+	if !ok {
+		app.mention_at = -1
+		return []int{}, -1, -1
+	}
+	if app.mention_at != at || app.mention_files.len == 0 {
+		root := os.getwd()
+		app.mention_files = collect_files(root, load_ignore(root), walk_cap)
+		app.mention_at = at
+	}
+	return rank_mentions(app.mention_files, q, mention_cap), at, end
+}
+
+// accept_mention replaces the active @token span with the selected path.
+// Directories insert `@dir/` and keep the popup open for drill-in;
+// files insert `@path ` and close it. Returns true when the popup
+// should stay open.
+fn (mut app App) accept_mention(mm []int) bool {
+	if mm.len == 0 {
+		return false
+	}
+	at, end, _, ok := mention_span(app.input, app.cursor)
+	if !ok {
+		return false
+	}
+	idx := if app.comp_sel < mm.len { app.comp_sel } else { 0 }
+	item := app.mention_files[mm[idx]]
+	insert := '@' + item.path + if item.is_dir { '/' } else { ' ' }
+	app.input = app.input[..at] + insert + app.input[end..]
+	app.cursor = at + insert.len
+	app.comp_sel = 0
+	if item.is_dir {
+		app.mention_at = at
+		return true
+	}
+	app.mention_at = -1
+	return false
+}
+
+// --- multiline input ---
+
+// max_input_vis caps visible input rows; the box grows up to this, then scrolls.
+const max_input_vis = 8
+
+// input_wrap_w returns the rune width available for one input visual row.
+fn input_wrap_w(w int) int {
+	v := w - 7
+	if v < 8 {
+		return 8
+	}
+	return v
+}
+
+// IVis is one wrapped visual row with its rune range in the whole input.
+struct IVis {
+	text  string
+	start int // rune idx inclusive
+	end   int // rune idx exclusive
+}
+
+// input_visuals wraps input into visual rows (prompt/indent excluded).
+// Newlines split logical lines; each line wraps at vis_w runes.
+fn input_visuals(input string, vis_w int) []IVis {
+	mut ww := vis_w
+	if ww < 1 {
+		ww = 1
+	}
+	lines := input.split('\n')
+	mut out := []IVis{}
+	mut off := 0
+	for li, ln in lines {
+		lrs := ln.runes()
+		if lrs.len == 0 {
+			out << IVis{'', off, off}
+		} else {
+			mut i := 0
+			for i < lrs.len {
+				e := if i + ww < lrs.len { i + ww } else { lrs.len }
+				out << IVis{lrs[i..e].string(), off + i, off + e}
+				i = e
+			}
+		}
+		if li < lines.len - 1 {
+			off += lrs.len + 1 // +1 for the '\n' rune
+		}
+	}
+	if out.len == 0 {
+		out << IVis{'', 0, 0}
+	}
+	return out
+}
+
+// rune_idx_at_byte returns the rune count in s[..at] (at clamped to s.len).
+fn rune_idx_at_byte(s string, at int) int {
+	mut a := at
+	if a < 0 {
+		a = 0
+	}
+	if a > s.len {
+		a = s.len
+	}
+	// back up to a rune boundary (don't split a multi-byte rune)
+	for a > 0 && a < s.len && (s[a] & 0xC0) == 0x80 {
+		a--
+	}
+	return s[..a].runes().len
+}
+
+// byte_at_rune_idx returns the byte offset for rune idx r in s.
+fn byte_at_rune_idx(s string, r int) int {
+	if r <= 0 {
+		return 0
+	}
+	rs := s.runes()
+	if r >= rs.len {
+		return s.len
+	}
+	return rs[..r].string().len
+}
+
+// cursor_to_visual maps a byte cursor to (global visual row, col in row).
+fn cursor_to_visual(input string, cursor int, vis_w int) (int, int) {
+	vis := input_visuals(input, vis_w)
+	r := rune_idx_at_byte(input, cursor)
+	// find logical line first (inclusive end so end-of-line sticks to its row)
+	lines := input.split('\n')
+	mut off := 0
+	mut row_base := 0
+	for _, ln in lines {
+		l := ln.runes().len
+		if r >= off && r <= off + l {
+			col := r - off
+			nch := if l == 0 { 1 } else { (l + vis_w - 1) / vis_w }
+			mut ci := if vis_w > 0 { col / vis_w } else { 0 }
+			if ci >= nch {
+				ci = nch - 1
+			}
+			c0 := ci * vis_w
+			return row_base + ci, col - c0
+		}
+		row_base += if l == 0 { 1 } else { (l + vis_w - 1) / vis_w }
+		off += l + 1
+	}
+	// end of input fallback: end of last visual row
+	if vis.len == 0 {
+		return 0, 0
+	}
+	last := vis[vis.len - 1]
+	return vis.len - 1, last.end - last.start
+}
+
+// visual_to_rune maps (global visual row, col) back to a rune idx.
+fn visual_to_rune(input string, vis_row int, vis_col int, vis_w int) int {
+	vis := input_visuals(input, vis_w)
+	if vis.len == 0 {
+		return 0
+	}
+	mut vr := vis_row
+	if vr < 0 {
+		vr = 0
+	}
+	if vr >= vis.len {
+		vr = vis.len - 1
+	}
+	v := vis[vr]
+	mut c := vis_col
+	if c < 0 {
+		c = 0
+	}
+	maxc := v.end - v.start
+	if c > maxc {
+		c = maxc
+	}
+	return v.start + c
+}
+
+// ensure_input_scroll clamps scroll so the cursor row stays visible.
+fn ensure_input_scroll(scroll int, cursor_vis int, total int) int {
+	mut s := scroll
+	if s < 0 {
+		s = 0
+	}
+	mut max_s := total - max_input_vis
+	if max_s < 0 {
+		max_s = 0
+	}
+	if s > max_s {
+		s = max_s
+	}
+	if cursor_vis < s {
+		s = cursor_vis
+	}
+	if cursor_vis >= s + max_input_vis {
+		s = cursor_vis - max_input_vis + 1
+	}
+	if s < 0 {
+		s = 0
+	}
+	if s > max_s {
+		s = max_s
+	}
+	return s
+}
