@@ -1,5 +1,18 @@
 module tui
 
+import os
+
+// isolate_home points HOME at a fresh empty dir so global custom commands
+// (~/.config/vcode) can't leak into completion tests. Returns old HOME.
+fn isolate_home() string {
+	old := os.getenv('HOME')
+	tmp := os.join_path(os.vtmp_dir(), 'vcode_tui_complete_test')
+	os.rmdir_all(tmp) or {}
+	os.mkdir_all(tmp) or { panic(err.msg()) }
+	os.setenv('HOME', tmp, true)
+	return old
+}
+
 fn test_input_visuals_basic() {
 	v := input_visuals('', 10)
 	assert v.len == 1 && v[0].text == '' && v[0].start == 0 && v[0].end == 0
@@ -117,6 +130,10 @@ fn test_insert_text_and_vert_move() {
 }
 
 fn test_cmd_list_ascending() {
+	old_home := isolate_home()
+	defer {
+		os.setenv('HOME', old_home, true)
+	}
 	for i in 1 .. cmd_list.len {
 		assert cmd_list[i - 1].name < cmd_list[i].name
 	}
@@ -127,12 +144,17 @@ fn test_cmd_list_ascending() {
 }
 
 fn test_cmd_matches_mcp_between_help_and_model() {
+	old_home := isolate_home()
+	defer {
+		os.setenv('HOME', old_home, true)
+	}
 	mut app := &App{}
 	app.input = '/m'
-	ms := app.cmd_matches()
+	cands := app.completion_list()
+	ms := filter_completions(cands, app.input)
 	mut names := []string{}
 	for i in ms {
-		names << cmd_list[i].name
+		names << cands[i].name
 	}
 	assert names == ['/mcp', '/model']
 }
