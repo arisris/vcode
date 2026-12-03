@@ -9,14 +9,15 @@ pub:
 	// 'primary' | 'subagent' | 'all'
 	mode   string
 	system string
-	// tool allow-list; empty means all 7 file/shell tools. The `subagent`
+	// tool allow-list; empty means all 12 file/shell/tools. The `subagent`
 	// tool itself is granted separately (primaries only, never nested).
 	tools []string
 	// max model steps for this agent (0 = use global default)
 	max_steps int
 }
 
-pub const readonly_tools = ['read', 'glob', 'grep', 'list']
+pub const readonly_tools = ['read', 'glob', 'grep', 'list', 'webfetch', 'todoread', 'question',
+	'diagnose']
 
 pub const builtin_agents = [
 	AgentDef{

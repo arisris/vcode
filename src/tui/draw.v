@@ -235,7 +235,18 @@ fn (mut app App) draw() {
 					colors << c_tool
 				}
 				app.tool_heads << ToolHead{ blk: bi, first: hfirst, last: lines.len }
-				if b.open {
+				// diff tools (edit/write) render a capped inline diff even
+				// while collapsed; the head click (toggle_tool_at) expands
+				// to the full capped body. Other tools keep the old
+				// behavior: body only when expanded, never capped.
+				if is_diff_tool(b.head) {
+					for dl in render_tool_body(b.head, b.body, b.open) {
+						for wl in wrap('  └ ' + dl.text, w - 4) {
+							lines << wl
+							colors << diff_color(dl.kind)
+						}
+					}
+				} else if b.open {
 					for wl in wrap('  └ ' + b.body, w - 4) {
 						lines << wl
 						colors << c_dim

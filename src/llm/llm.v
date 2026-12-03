@@ -598,3 +598,47 @@ fn (c Client) stream_chat(messages []Message, tools []ToolDef, on_text TextFn, o
 	acc.finalize_non_stream(resp.body)
 	return acc.result()
 }
+
+// complete_once is a single non-streaming chat call returning the assistant
+// text. Used for small background jobs (/compact summarization) where the
+// streaming callbacks add nothing. Tool calls are ignored by design: pass
+// no tools for pure-text jobs.
+pub fn (c Client) complete_once(messages []Message, timeout_s int) !string {
+	mut sb := strings.new_builder(4096)
+	sb.write_string('{"model":')
+	sb.write_string(esc(c.model))
+	sb.write_string(',"stream":false,"messages":[')
+	for i, m in messages {
+		if i > 0 {
+			sb.write_string(',')
+		}
+		sb.write_string(encode_message(m))
+	}
+	sb.write_string('],"tools":[]}')
+	mut h := http.new_header(
+		key:   .content_type
+		value: 'application/json'
+	)
+	if c.api_key != '' {
+		h.add(.authorization, 'Bearer ' + c.api_key)
+	}
+	to := if timeout_s <= 0 { 60 } else { timeout_s }
+	resp := http.fetch(
+		url:           c.base_url.trim_string_right('/') + '/chat/completions'
+		method:        .post
+		header:        h
+		data:          sb.str()
+		read_timeout:  i64(to) * time.second
+		write_timeout: i64(60) * time.second
+	)!
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return error('chat API HTTP ${resp.status_code}: ${short_body(resp.body)}')
+	}
+	mut acc := Acc{
+		on_text: fn (_ string) {}
+		on_tool: fn (_ ToolCall) {}
+	}
+	acc.finalize_non_stream(resp.body)
+	res := acc.result()!
+	return res.text
+}

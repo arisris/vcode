@@ -33,9 +33,18 @@ fn test_plan_and_explore_are_readonly() {
 	assert 'read' in plan.tools
 	assert 'write' !in plan.tools
 	assert 'edit' !in plan.tools
+	// new read-only tools are visible to plan/explore; todowrite is not
+	for t in ['webfetch', 'todoread', 'question', 'diagnose'] {
+		assert t in plan.tools
+	}
+	assert 'todowrite' !in plan.tools
 	ex := get_agent('explore')
 	assert 'bash' !in ex.tools
 	assert 'read' in ex.tools
+	for t in ['webfetch', 'todoread', 'question', 'diagnose'] {
+		assert t in ex.tools
+	}
+	assert 'todowrite' !in ex.tools
 	assert get_agent('build').tools.len == 0
 }
 
@@ -61,8 +70,8 @@ fn test_mcp_tools_visible_to_build_hidden_from_plan() {
 		}
 	}
 	assert found == false
-	assert build.tool_defs().len == 8 // 7 tools + subagent
-	assert plan.tool_defs().len == 5 // readonly + subagent, no MCP
+	assert build.tool_defs().len == 13 // 12 tools + subagent
+	assert plan.tool_defs().len == 9 // readonly (8) + subagent, no MCP
 	mut found_plan := false
 	for t in plan.tool_defs() {
 		if t.name.starts_with('mcp_') {

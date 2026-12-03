@@ -81,12 +81,15 @@ struct CmdInfo {
 const cmd_list = [
 	CmdInfo{'/agent', 'select agent (plan/build)'},
 	CmdInfo{'/clear', 'clear transcript'},
+	CmdInfo{'/compact', 'shrink context (summarize)'},
 	CmdInfo{'/exit', 'quit'},
 	CmdInfo{'/help', 'show help'},
 	CmdInfo{'/mcp', 'list MCP servers'},
 	CmdInfo{'/model', 'select model'},
 	CmdInfo{'/new', 'new session'},
 	CmdInfo{'/perms', 'view/change tool permissions'},
+	CmdInfo{'/reload', 'reload config files'},
+	CmdInfo{'/resume', 'load saved session'},
 	CmdInfo{'/sessions', 'list sessions'},
 ]
 
@@ -183,6 +186,8 @@ mut:
 	agent_items []string
 	// mcp picker state (parallel to modal.lines when tag == 'mcp')
 	mcp_names []string
+	// resume picker items: saved session ids (parallel to modal.lines)
+	resume_items []string
 	// shared MCP registry (servers started at launch, toggled via /mcp)
 	mcp     &mcp.Registry = unsafe { nil }
 	has_mcp bool

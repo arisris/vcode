@@ -2,13 +2,45 @@ module tui
 
 import config
 
+// perm_name_w is the padding width for tool names (longest tool + 1).
+fn perm_name_w() int {
+	mut w := 0
+	for t in config.perm_tools {
+		if t.len > w {
+			w = t.len
+		}
+	}
+	return w + 1
+}
+
+// perm_rule_summary shortens a tool's rule list for the modal row:
+// `[N rules: pat1, pat2]` capped at two patterns.
+fn perm_rule_summary(pats []string) string {
+	if pats.len == 0 {
+		return ''
+	}
+	shown := if pats.len > 2 { pats[..2] } else { pats }
+	mut s := '[${pats.len} rule(s): ${shown.join(', ')}'
+	if pats.len > 2 {
+		s += ', …'
+	}
+	return s + ']'
+}
+
 // perm_lines renders the /perms modal rows: one tool per row with its
-// current policy plus a hint. Names are padded so policies align.
+// current policy plus a hint. Names are padded so policies align; tools
+// with granular rules show a rule summary suffix.
 fn perm_lines(cfg config.Config) []string {
 	mut out := []string{}
+	w := perm_name_w()
 	for t in config.perm_tools {
 		desc := config.perm_descs[t] or { '' }
-		out << '${t + ' '.repeat(7 - t.len)}${cfg.policy_for(t)}   ${desc}'
+		mut line := '${t + ' '.repeat(w - t.len)}${cfg.policy_for(t)}   ${desc}'
+		pats := cfg.rules[t] or { []string{} }
+		if pats.len > 0 {
+			line += '  ' + perm_rule_summary(pats)
+		}
+		out << line
 	}
 	return out
 }

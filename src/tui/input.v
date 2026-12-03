@@ -1,6 +1,7 @@
 module tui
 
 import agent
+import config
 import llm
 import os
 
@@ -134,17 +135,23 @@ fn (mut app App) run_command(cmd string) {
 			}
 		}
 		'/help' {
-			app.open_modal('help — commands', [
+			mut help_lines := [
 				'/agent      select agent (plan/build)',
 				'/clear      clear transcript + history',
+				'/compact    shrink context (summarize old turns)',
 				'/exit       quit (also /q, /quit)',
 				'/help       show this help',
 				'/mcp        list MCP servers (enter toggle · r reconnect)',
 				'/model      select model',
 				'/new        new session tab (parallel agents)',
 				'/perms      view/change tool permissions',
+				'/reload     reload config files',
+				'/resume     load saved session (id optional)',
 				'/sessions   list sessions (enter switch · ctrl+d delete)',
 				'@/path       mention file (autocomplete · tab completes)',
+				'',
+				'custom: /<name> from agents/*.md + commands/*.md',
+				'  (cwd and ~/.config/vcode/; {{args}} gets your text)',
 				'',
 				'keys',
 				'  enter send · shift+enter newline (alt+enter/ctrl+o too)',
@@ -156,7 +163,8 @@ fn (mut app App) run_command(cmd string) {
 				'  drag select text (transcript + input) · right-click copies',
 				'  click tool head (▸/▾) expands/collapses its result',
 				'  y allow · a always · n deny (permission card: arrows+enter, click)',
-			])
+			]
+			app.open_modal('help — commands', help_lines)
 		}
 		'/sessions' {
 			app.save_current()
@@ -175,11 +183,33 @@ fn (mut app App) run_command(cmd string) {
 			}
 		}
 		'/perms' {
-			app.open_modal('permissions (up/down move, left/right cycle, esc close)',
-				perm_lines(app.cfg))
-			app.modal.selectable = true
-			app.modal.tag = 'perms'
-			app.modal.sel = 0
+			if parts.len == 1 {
+				app.open_modal('permissions (up/down move, left/right cycle, esc close)',
+					perm_lines(app.cfg))
+				app.modal.selectable = true
+				app.modal.tag = 'perms'
+				app.modal.sel = 0
+			} else {
+				app.run_perms_args(parts[1..])
+			}
+		}
+		'/reload' {
+			app.reload_config()
+		}
+		'/resume' {
+			if parts.len == 1 {
+				metas := list_saved_sessions()
+				app.resume_items = metas.map(it.id)
+				app.open_modal('resume — saved sessions (enter load · esc close)', resume_lines(metas))
+				app.modal.selectable = true
+				app.modal.tag = 'resume'
+				app.modal.sel = 0
+			} else {
+				app.open_saved(parts[1..].join(' ').trim_space())
+			}
+		}
+		'/compact' {
+			app.do_compact()
 		}
 		'/agent' {
 			items := agent.primary_agents()
@@ -230,13 +260,90 @@ fn (mut app App) run_command(cmd string) {
 			app.modal.sel = 0
 		}
 		else {
-			app.transcript << Block{ kind: 'error', body: 'unknown command ${parts[0]} (try /help)' }
+			// dynamic slash-commands from agents/*.md + commands/*.md
+			// (cwd and ~/.config/vcode/); typed in full they always run.
+			name := parts[0][1..]
+			if cmddef := agent.find_custom_command(name) {
+				args := if cmd.len > parts[0].len { cmd[parts[0].len..].trim_space() } else { '' }
+				app.run_custom_command(cmddef, args)
+			} else {
+				app.transcript << Block{ kind: 'error', body: 'unknown command ${parts[0]} (try /help)' }
+			}
 		}
 	}
 	app.follow = true
 }
 
-// cmd_matches returns cmd_list indices matching the current input.
+// run_perms_args handles `/perms` with arguments (the bare form opens the
+// modal above). Usage:
+//   /perms <tool>                        show policy + rules
+//   /perms <tool> <allow|ask|deny>        set base policy
+//   /perms <tool> allow <pattern...>     append an allow rule (glob, `*`/`?`)
+//   /perms <tool> deny <pattern...>      append a deny rule
+//   /perms <tool> clear                  drop all rules for the tool
+// Patterns match the tool's free-form argument (bash command, file path,
+// url, ...); `!`-prefixed patterns deny. The last matching rule wins,
+// otherwise the base policy applies. Changes persist to vcode.json.
+fn (mut app App) run_perms_args(args []string) {
+	perms_usage := 'usage: /perms [tool] [allow|ask|deny | allow <pat...> | deny <pat...> | clear]'
+	if args.len == 0 {
+		app.status = perms_usage
+		return
+	}
+	tool := args[0].to_lower()
+	if tool !in config.perm_tools {
+		app.status = 'unknown tool ${tool} (try /perms)'
+		return
+	}
+	if args.len == 1 {
+		pats := app.cfg.rules[tool] or { []string{} }
+		mut s := '${tool}: ${app.cfg.policy_for(tool)}'
+		if pats.len > 0 {
+			s += '  rules: ' + pats.join(' | ')
+		}
+		app.status = s
+		app.follow = true
+		return
+	}
+	sub := args[1].to_lower()
+	if sub == 'clear' {
+		if app.cfg.clear_rules(tool) {
+			app.ag.cfg.clear_rules(tool)
+			app.cfg.save()
+			app.save_current()
+			app.status = '${tool}: rules cleared (saved to vcode.json)'
+		} else {
+			app.status = '${tool}: no rules to clear'
+		}
+		app.follow = true
+		return
+	}
+	if args.len == 2 && (sub == 'allow' || sub == 'ask' || sub == 'deny') {
+		app.cfg.set_perm(tool, sub)
+		app.ag.cfg.set_perm(tool, sub)
+		app.cfg.save()
+		app.save_current()
+		app.status = '${tool}: ${sub} (saved to vcode.json)'
+		app.follow = true
+		return
+	}
+	if (sub == 'allow' || sub == 'deny') && args.len >= 3 {
+		pat := args[2..].join(' ')
+		if app.cfg.add_rule(tool, pat, sub == 'deny') {
+			// mirror into the running agent copy (workers are forked from it)
+			app.ag.cfg.add_rule(tool, pat, sub == 'deny')
+			app.cfg.save()
+			app.save_current()
+			app.status = '${tool}: +${sub} `${pat}` (saved to vcode.json)'
+		} else {
+			app.status = '${tool}: rule not added (empty or duplicate?)'
+		}
+		app.follow = true
+		return
+	}
+	app.status = perms_usage
+}
+
 // Only active for a partial '/cmd' token (no space, not an exact hit).
 // Single-line only: multiline input never shows the popup.
 // Aliases never list themselves: typing one matches its target.
@@ -327,6 +434,22 @@ fn (mut app App) apply_modal() {
 		} else {
 			app.modal.lines = app.session_lines()
 		}
+		return
+	}
+	if app.modal.tag == 'resume' {
+		if app.resume_items.len == 0 {
+			app.has_modal = false
+			return
+		}
+		mut idx := app.modal.sel
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= app.resume_items.len {
+			idx = app.resume_items.len - 1
+		}
+		app.has_modal = false
+		app.open_saved(app.resume_items[idx])
 		return
 	}
 	if app.modal.tag == 'perms' {

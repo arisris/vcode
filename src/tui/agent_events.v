@@ -66,6 +66,7 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.follow = true
 			app.sessions[app.active].just_done = true
 			app.sync_live_to_active()
+			app.persist_active()
 		}
 		'turn_error' {
 			app.flush_stream()
@@ -75,6 +76,7 @@ fn (mut app App) apply(ev agent.UiEvent) {
 			app.follow = true
 			app.sessions[app.active].just_done = true
 			app.sync_live_to_active()
+			app.persist_active()
 		}
 		else {}
 	}
@@ -137,6 +139,7 @@ fn (mut app App) apply_to_session(idx int, ev agent.UiEvent) {
 			s.status = 'ready'
 			s.follow = true
 			s.just_done = true
+			persist_session(app.sessions[idx])
 		}
 		'turn_error' {
 			if s.streaming != '' {
@@ -148,6 +151,7 @@ fn (mut app App) apply_to_session(idx int, ev agent.UiEvent) {
 			s.status = 'error'
 			s.follow = true
 			s.just_done = true
+			persist_session(app.sessions[idx])
 		}
 		else {}
 	}

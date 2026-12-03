@@ -106,6 +106,7 @@ fn (mut app App) save_current() {
 	app.sessions[app.active].perm_sel = app.perm_sel
 	app.sessions[app.active].open_tool = app.open_tool
 	app.sessions[app.active].open_call = app.open_call
+	app.persist_active()
 }
 
 // load_active restores live state from the active session.

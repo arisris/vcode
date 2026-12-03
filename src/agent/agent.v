@@ -57,10 +57,10 @@ pub fn new_agent_for(cfg config.Config, evch chan UiEvent, replych chan string, 
 	steps := if def.max_steps > 0 { def.max_steps } else { cfg.max_steps }
 	return Agent{
 		client:       llm.Client{
-			base_url: cfg.base_url
-			api_key:  cfg.api_key
+			base_url: cfg.effective_base_url()
+			api_key:  cfg.effective_api_key()
 			model:    cfg.model
-			api:      cfg.api
+			api:      cfg.effective_api()
 		}
 		max_steps:    steps
 		cfg:          cfg
@@ -93,10 +93,18 @@ fn (ag &Agent) tool_defs() []llm.ToolDef {
 
 fn (ag &Agent) sys_prompt() string {
 	d := ag.def()
-	if d.system != '' {
-		return d.system + ' Work in ${os.getwd()}. Be concise.'
+	mut base := if d.system != '' {
+		d.system + ' Work in ${os.getwd()}. Be concise.'
+	} else {
+		system_prompt()
 	}
-	return system_prompt()
+	// project/user instructions from AGENTS.md ride along on every turn
+	// (both primaries and subagents).
+	extra := load_agents_md()
+	if extra != '' {
+		base += '\n\nProject instructions (AGENTS.md):\n' + extra
+	}
+	return base
 }
 
 pub fn system_prompt() string {
@@ -190,7 +198,7 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 		}
 		return res
 	}
-	policy := ag.cfg.policy_for(tc.name)
+	policy := ag.cfg.policy_for_arg(tc.name, tools.rule_arg(tc.name, tc.arguments))
 	mut decision := tools.decide(policy)
 	if decision == .ask && ag.allow_always[tc.name] {
 		decision = .allow
@@ -264,7 +272,7 @@ fn (mut ag Agent) run_mcp_tool(tc llm.ToolCall) string {
 		call_id: tc.id
 		sid:     sid
 	}
-	policy := ag.cfg.policy_for(tc.name)
+	policy := ag.cfg.policy_for_arg(tc.name, tools.rule_arg(tc.name, tc.arguments))
 	mut decision := tools.decide(policy)
 	if decision == .ask && ag.allow_always[tc.name] {
 		decision = .allow
