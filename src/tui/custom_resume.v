@@ -12,7 +12,7 @@ fn (mut app App) open_saved(id string) {
 		app.follow = true
 		return
 	}
-	if app.has_pending {
+	if app.has_pending || app.has_question {
 		app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 		return
 	}
@@ -27,6 +27,9 @@ fn (mut app App) open_saved(id string) {
 		app.follow = true
 		return
 	}
+	// disk transcripts never have a live worker: scrub rows that were still
+	// `running` when persisted (killed mid-turn), or they spin forever.
+	close_stale_tools(mut s.transcript)
 	app.save_current()
 	app.bump_sid_past(s.id)
 	s.untitled = s.title == 'New Session' && session_empty(s)
@@ -105,11 +108,18 @@ fn (mut app App) run_custom_command(cmd agent.CustomCommand, args string) {
 	spawn worker(wag, prompt)
 }
 
-// do_compact shrinks the active history: a best-effort one-shot LLM
-// summary when a key is configured, honest truncation otherwise.
+// do_compact shrinks the active history. The summary is produced off the UI
+// thread: complete_once blocks on HTTP for seconds, and a frozen UI batches
+// every key typed meanwhile into a single text event (term.ui merges one
+// read() into one event), so queued Enters land as literal newlines instead
+// of submitting. Async keeps input responsive; the result applies via event.
 fn (mut app App) do_compact() {
-	if app.busy || app.has_pending {
+	if app.busy || app.has_pending || app.has_question {
 		app.status = 'tab is busy — wait for the turn to finish'
+		return
+	}
+	if app.compacting {
+		app.status = 'already compacting — wait for the summary'
 		return
 	}
 	hist := app.ag.history.clone()
@@ -119,10 +129,23 @@ fn (mut app App) do_compact() {
 		return
 	}
 	dropped := agent.dropped_for_compact(hist, agent.compact_keep_last)
-	mut summary := agent.compaction_stub(dropped.len)
-	if app.cfg.effective_api_key() != '' {
-		msgs := [llm.Message{ role: 'user', content: agent.build_compact_prompt(dropped) }]
-		got := app.ag.client.complete_once(msgs, 20) or { '' }
+	prompt := agent.build_compact_prompt(dropped)
+	stub := agent.compaction_stub(dropped.len)
+	app.compacting = true
+	app.status = 'compacting...'
+	app.follow = true
+	app.sync_live_to_active()
+	client := app.ag.client
+	spawn compact_worker(app.evch, client, prompt, stub, app.sessions[app.active].id)
+}
+
+// compact_worker summarizes dropped turns off the UI thread, then posts the
+// summary back; the UI applies it to the then-current history.
+fn compact_worker(evch chan agent.UiEvent, client llm.Client, prompt string, stub string, sid string) {
+	mut summary := stub
+	if client.api_key != '' {
+		msgs := [llm.Message{ role: 'user', content: prompt }]
+		got := client.complete_once(msgs, 20) or { '' }
 		if got.trim_space() != '' {
 			mut s := got.trim_space()
 			if s.len > 2000 {
@@ -131,13 +154,23 @@ fn (mut app App) do_compact() {
 			summary = s
 		}
 	}
+	evch <- agent.UiEvent{
+		kind: 'compact_done'
+		text: summary
+		sid:  sid
+	}
+}
+
+// apply_compact_done folds a worker-produced summary into hist: truncate to
+// the original system prompt + summary + recent tail. Returns the new history
+// plus before/after counts for the info line. Shared by live and background
+// sessions; a no-op when there is nothing to compact (e.g. /clear won).
+fn apply_compact_done(hist []llm.Message, summary string) ([]llm.Message, int, int) {
 	before := hist.len
-	app.flush_stream()
-	app.ag.history = agent.compact_messages(hist, summary, agent.compact_keep_last)
-	after := app.ag.history.len
-	app.transcript << Block{ kind: 'info', body: 'compacted ${before} → ${after} messages' }
-	app.sync_live_to_active()
-	app.persist_active()
-	app.status = 'compacted ${before} → ${after} msgs'
-	app.follow = true
+	if before < agent.compact_threshold {
+		return hist.clone(), before, before
+	}
+	mut out := agent.compact_messages(hist.clone(), summary, agent.compact_keep_last)
+	after := out.len
+	return out, before, after
 }

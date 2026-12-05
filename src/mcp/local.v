@@ -162,7 +162,7 @@ pub fn (mut h McpHandle) call(tool string, args_json string) (string, bool) {
 	if !args.starts_with('{') {
 		return 'mcp ${h.name}.${tool}: arguments must be a JSON object', true
 	}
-	params := '{"name":${json2.encode(tool)},"arguments":${args}}'
+	params := tool_call_params_of(tool, args)
 	timeout := if h.conf.timeout_s > 0 { h.conf.timeout_s } else { 30 }
 	res := h.rpc('tools/call', params, timeout) or {
 		return 'mcp ${h.display_of_self(tool)}: ${err.msg()}', true

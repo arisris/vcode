@@ -29,9 +29,18 @@ pub:
 	kind DiffKind
 }
 
+// is_diff_tool_name reports whether a tool renders its body as a diff
+// (edit/write results). Prefer this over the head-sniffing is_diff_tool:
+// heads are now opencode-style summaries (`✓ edit path`), so prefix
+// matching on them is legacy-only.
+pub fn is_diff_tool_name(tool string) bool {
+	return tool == 'edit' || tool == 'write'
+}
+
 // is_diff_tool reports whether a tool head should render its body as a
 // diff (edit/write results). Matching is prefix-based on the
-// '<tool>(<args>)' head format built in agent_events.v.
+// legacy '<tool>(<args>)' head format; new blocks carry Block.tool and
+// should use is_diff_tool_name instead.
 pub fn is_diff_tool(head string) bool {
 	return head.starts_with('edit(') || head.starts_with('write(')
 }
@@ -96,7 +105,7 @@ pub fn diff_texts(old_text string, new_text string, max_lines int) []DiffLine {
 pub fn render_tool_body(head string, body string, open bool) []DiffLine {
 	limit := if open { diff_open_lines } else { diff_collapsed_lines }
 	lines := body.split_into_lines()
-	diff_mode := is_diff_tool(head)
+	diff_mode := is_diff_tool(head) || is_diff_tool_name(head)
 	mut out := []DiffLine{}
 	for ln in lines {
 		kind := if diff_mode { classify_diff_line(ln) } else { DiffKind.ctx }

@@ -65,6 +65,46 @@ fn (app &App) line_bounds() (int, int) {
 	return a, b
 }
 
+// press_enter runs the plain-Enter logic: accept a visible completion, then
+// submit. Extracted so batched newlines (feed_keys) behave exactly like
+// paced Enter presses.
+fn (mut app App) press_enter() {
+	if !app.busy && !app.has_pending {
+		ms := app.cmd_matches()
+		if ms.len > 0 {
+			app.accept_completion(ms)
+		} else {
+			mm, _, _ := app.mention_matches()
+			if mm.len > 0 {
+				app.accept_mention(mm)
+				return
+			}
+		}
+	}
+	app.submit()
+}
+
+// feed_keys processes raw batch text in the main input context. term.ui
+// merges one read() into a single event, so a burst (fast typing, queued keys
+// flushed after a freeze) arrives with its Enters embedded as \n —
+// insert_text alone would keep them as literal newlines and never submit.
+// A batch whose only newline is the trailing one is a typed line plus Enter:
+// insert it and submit, however long (prompts are routinely >72 chars, and
+// tmux/scripted input arrives in one read). Batches with interior newlines
+// are pastes: keep them as a multiline draft.
+fn (mut app App) feed_keys(s string) {
+	mut t := s.replace('\r\n', '\n').replace('\r', '\n')
+	if t.count('\n') == 1 && t.ends_with('\n') {
+		line := t[..t.len - 1]
+		if line != '' {
+			app.insert_text(line)
+		}
+		app.press_enter()
+		return
+	}
+	app.insert_text(t)
+}
+
 fn (mut app App) submit() {
 	text := app.input.trim_space()
 	if text == '' {
@@ -81,7 +121,7 @@ fn (mut app App) submit() {
 		return
 	}
 	if app.any_pending() {
-		app.status = 'resolve the pending approval first (y/a/n, arrows+enter)'
+		app.status = 'resolve the pending approval/question first (arrows+enter, esc cancel)'
 		return
 	}
 	if app.busy {
@@ -123,7 +163,7 @@ fn (mut app App) run_command(cmd string) {
 			app.quit()
 		}
 		'/clear' {
-			if app.busy || app.has_pending {
+			if app.busy || app.has_pending || app.has_question {
 				app.status = 'tab is busy — wait for the turn to finish'
 			} else {
 				app.transcript = []Block{}
@@ -174,7 +214,7 @@ fn (mut app App) run_command(cmd string) {
 			app.modal.sel = app.active
 		}
 		'/new' {
-			if app.has_pending {
+			if app.has_pending || app.has_question {
 				app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 			} else {
 				app.save_current()
@@ -471,7 +511,7 @@ fn (mut app App) apply_modal() {
 		}
 		a := app.agent_items[idx]
 		if a != app.ag.agent_id {
-			if app.busy || app.has_pending {
+			if app.busy || app.has_pending || app.has_question {
 				app.status = 'tab is busy — wait for the turn to finish'
 				return
 			}

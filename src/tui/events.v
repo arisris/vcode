@@ -14,11 +14,11 @@ fn on_event(e &ui.Event, x voidptr) {
 	if e.typ == .mouse_down {
 		app.hover_x = e.x - 1
 		app.hover_y = e.y - 1
-		if e.button == .left && !app.has_modal && !app.has_pending {
+		if e.button == .left && !app.has_modal && !app.has_pending && !app.has_question {
 			app.handle_click(e.x - 1, e.y - 1)
 		} else if e.button == .left && !app.has_modal && app.has_pending {
 			app.click_perm(e.x - 1, e.y - 1)
-		} else if e.button == .right && !app.has_modal && !app.has_pending {
+		} else if e.button == .right && !app.has_modal && !app.has_pending && !app.has_question {
 			app.copy_selection()
 		}
 		return
@@ -26,13 +26,13 @@ fn on_event(e &ui.Event, x voidptr) {
 	if e.typ == .mouse_drag {
 		app.hover_x = e.x - 1
 		app.hover_y = e.y - 1
-		if !app.has_modal && !app.has_pending {
+		if !app.has_modal && !app.has_pending && !app.has_question {
 			app.drag_select(e.x - 1, e.y - 1)
 		}
 		return
 	}
 	if e.typ == .mouse_scroll {
-		if !app.has_modal && !app.has_pending {
+		if !app.has_modal && !app.has_pending && !app.has_question {
 			// NOTE: V term.ui inverts the wheel: SGR Cb=64 (physical
 			// wheel-up) arrives as .down and Cb=65 (wheel-down) as .up
 			// (termios_nix.c.v: `if typ & 1 == 0 { down } else { up }`).
@@ -51,6 +51,90 @@ fn on_event(e &ui.Event, x voidptr) {
 		return
 	}
 	if e.typ != .key_down {
+		return
+	}
+	if app.has_question {
+		mut st := &app.question
+		match e.code {
+			.up {
+				n := st.rows()
+				if n > 0 {
+					st.opt_sel = (st.opt_sel - 1 + n) % n
+					app.sync_live_to_active()
+				}
+				return
+			}
+			.down {
+				n := st.rows()
+				if n > 0 {
+					st.opt_sel = (st.opt_sel + 1) % n
+					app.sync_live_to_active()
+				}
+				return
+			}
+			.space {
+				// on the custom row space is text, not confirm: otherwise a
+				// multi-word answer submits truncated at the first space.
+				if st.is_custom() {
+					st.custom += ' '
+					app.sync_live_to_active()
+					return
+				}
+				if st.q_idx >= 0 && st.q_idx < st.multi.len && st.multi[st.q_idx] {
+					if st.opt_sel >= 0 && st.opt_sel < st.picked.len {
+						st.picked[st.opt_sel] = !st.picked[st.opt_sel]
+						app.sync_live_to_active()
+					}
+					return
+				}
+				app.question_confirm()
+				return
+			}
+			.enter {
+				app.question_confirm()
+				return
+			}
+			.escape {
+				app.question_cancel()
+				return
+			}
+			.backspace {
+				if st.custom.len > 0 {
+					prev := prev_rune_start(st.custom, st.custom.len)
+					st.custom = st.custom[..prev]
+					app.sync_live_to_active()
+				}
+				return
+			}
+			else {}
+		}
+		mut s := ''
+		if e.utf8 != '' {
+			s = e.utf8
+		} else if e.ascii >= 32 && e.ascii < 127 {
+			s = e.ascii.ascii_str()
+		}
+		if s != '' {
+			// typing jumps to the custom row and edits it
+			if !st.is_custom() {
+				st.opt_sel = st.rows() - 1
+			}
+			// same batch artifact as the input box: a single trailing
+			// newline is an Enter (confirm); interior newlines mean a paste
+			// (keep as draft).
+			mut t := s.replace('\r\n', '\n').replace('\r', '\n')
+			if t.count('\n') == 1 && t.ends_with('\n') {
+				t = t[..t.len - 1]
+				if t != '' {
+					st.custom += t
+				}
+				app.sync_live_to_active()
+				app.question_confirm()
+				return
+			}
+			st.custom += t
+			app.sync_live_to_active()
+		}
 		return
 	}
 	if app.has_pending {
@@ -216,21 +300,21 @@ fn on_event(e &ui.Event, x voidptr) {
 				app.insert_newline()
 				return
 			}
-			if !app.busy && !app.has_pending {
-				ms := app.cmd_matches()
-				if ms.len > 0 {
-					app.accept_completion(ms)
-				} else {
-					// @mention: accept the path and stay in the input
-					// (a second enter submits)
-					mm, _, _ := app.mention_matches()
-					if mm.len > 0 {
-						app.accept_mention(mm)
-						return
-					}
+			// term.ui merges one read() into one event: an Enter batched with
+			// surrounding text arrives as code=.enter with the whole batch in
+			// utf8. Honor the Enter first, then feed the rest through the
+			// batch splitter; a lone Enter (or a kitty-protocol Enter without
+			// \n) takes the normal path.
+			if e.utf8.contains('\n') && e.utf8 != '\n' {
+				app.press_enter()
+				mut rest := e.utf8.replace('\r\n', '\n').replace('\r', '\n')
+				rest = rest.trim_string_left('\n')
+				if rest != '' {
+					app.feed_keys(rest)
 				}
+				return
 			}
-			app.submit()
+			app.press_enter()
 		}
 		.escape {
 			app.input = ''
@@ -342,8 +426,10 @@ fn on_event(e &ui.Event, x voidptr) {
 				s = e.ascii.ascii_str()
 			}
 			if s != '' {
-				// pasted text may carry newlines; normalize and keep them
-				app.insert_text(s)
+				// batches may carry newlines (fast bursts, post-freeze
+				// flush): feed_keys submits completed lines like paced
+				// Enters and keeps pastes as draft.
+				app.feed_keys(s)
 			}
 		}
 	}

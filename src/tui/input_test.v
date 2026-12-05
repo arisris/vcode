@@ -129,6 +129,58 @@ fn test_insert_text_and_vert_move() {
 	assert a == 0 && b == 1
 }
 
+// feed_keys with no newline is a plain insert (paced typing, single read).
+fn test_feed_keys_plain_insert() {
+	mut app := &App{}
+	app.feed_keys('hello')
+	assert app.input == 'hello'
+	assert app.cursor == 5
+}
+
+// a batch whose only newline is trailing is a typed line plus Enter: the
+// line submits like a paced Enter instead of landing as a literal newline.
+// busy refuses the submit and keeps the draft (no worker spawned).
+fn test_feed_keys_single_newline_submits() {
+	mut app := &App{}
+	app.busy = true
+	app.feed_keys('hello\n')
+	assert app.input == 'hello'
+	assert app.status == 'busy — this tab is already running'
+}
+
+// length is irrelevant: real prompts routinely exceed 72 chars and still
+// arrive batched with their Enter (scripted input, tmux, post-freeze flush).
+fn test_feed_keys_long_line_submits() {
+	mut app := &App{}
+	app.busy = true
+	long := 'x'.repeat(200) + '\n'
+	app.feed_keys(long)
+	assert app.input == 'x'.repeat(200)
+	assert app.status == 'busy — this tab is already running'
+}
+
+// slash batches complete + run: '/compact' buried in a burst still executes
+// (when idle it would run the command; busy refuses with input cleared).
+fn test_feed_keys_slash_batch_runs_command() {
+	mut app := &App{}
+	app.busy = true
+	app.feed_keys('/compact\n')
+	assert app.input == ''
+	assert app.status == 'tab is busy — wait for the turn to finish'
+}
+
+// batches with interior newlines are pastes: newlines stay as draft.
+fn test_feed_keys_paste_keeps_newlines() {
+	mut app := &App{}
+	app.busy = true
+	app.feed_keys('l1\nl2\nl3')
+	assert app.input == 'l1\nl2\nl3'
+	app.input = ''
+	app.cursor = 0
+	app.feed_keys('l1\nl2\nl3\n')
+	assert app.input == 'l1\nl2\nl3\n'
+}
+
 fn test_cmd_list_ascending() {
 	old_home := isolate_home()
 	defer {

@@ -100,6 +100,7 @@ fn test_do_compact_small_noop() {
 fn test_do_compact_offline_truncates() {
 	with_iso_dir(fn (_ string) {
 		mut app := mk_app()
+		app.evch = chan agent.UiEvent{cap: 8}
 		mut h := [llm.Message{ role: 'system', content: 'sys' }]
 		for i in 0 .. 8 {
 			h << llm.Message{ role: 'user', content: 'q${i}' }
@@ -109,6 +110,13 @@ fn test_do_compact_offline_truncates() {
 		// no API key configured: offline truncation path (no network)
 		assert app.cfg.effective_api_key() == ''
 		app.do_compact()
+		// async: summary arrives via event, input stays responsive
+		assert app.compacting == true
+		assert app.status == 'compacting...'
+		ev := <-app.evch
+		assert ev.kind == 'compact_done'
+		app.apply(ev)
+		assert app.compacting == false
 		assert app.ag.history.len == agent.compact_keep_last + 2
 		assert app.ag.history[0].content == 'sys'
 		assert app.ag.history[1].content.contains('older messages dropped')

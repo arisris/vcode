@@ -104,6 +104,8 @@ fn (mut app App) save_current() {
 	app.sessions[app.active].pending = app.pending
 	app.sessions[app.active].has_pending = app.has_pending
 	app.sessions[app.active].perm_sel = app.perm_sel
+	app.sessions[app.active].question = app.question
+	app.sessions[app.active].has_question = app.has_question
 	app.sessions[app.active].open_tool = app.open_tool
 	app.sessions[app.active].open_call = app.open_call
 	app.persist_active()
@@ -130,6 +132,8 @@ fn (mut app App) load_active() {
 	app.pending = s.pending
 	app.has_pending = s.has_pending
 	app.perm_sel = s.perm_sel
+	app.question = s.question
+	app.has_question = s.has_question
 	app.open_tool = s.open_tool
 	app.open_call = s.open_call
 }
@@ -147,14 +151,14 @@ fn (app &App) sess_idx(sid string) int {
 	return -1
 }
 
-// any_pending reports whether any session waits for approval.
+// any_pending reports whether any session waits for approval or answers.
 fn (app &App) any_pending() bool {
 	for s in app.sessions {
-		if s.has_pending {
+		if s.has_pending || s.has_question {
 			return true
 		}
 	}
-	return app.has_pending
+	return app.has_pending || app.has_question
 }
 
 // switch_tab moves to sessions[i]. Always allowed except while the active tab
@@ -167,7 +171,7 @@ fn (mut app App) switch_tab(i int) bool {
 	if i < 0 || i >= app.sessions.len {
 		return false
 	}
-	if app.has_pending {
+	if app.has_pending || app.has_question {
 		app.status = 'answer the pending approval first (y/a/n, arrows+enter)'
 		return false
 	}
@@ -190,7 +194,7 @@ fn (mut app App) close_tab_at(i int) {
 	if app.sessions.len == 0 || i < 0 || i >= app.sessions.len {
 		return
 	}
-	if app.sessions[i].busy || app.sessions[i].has_pending {
+	if app.sessions[i].busy || app.sessions[i].has_pending || app.sessions[i].has_question {
 		app.status = 'tab is busy — wait for the turn to finish'
 		return
 	}
@@ -222,7 +226,7 @@ fn (app &App) session_lines() []string {
 	for i, s in app.sessions {
 		mark := if i == app.active { '●' } else { '○' }
 		busy := if s.busy { ' …running' } else { '' }
-		pend := if s.has_pending { ' [approval]' } else { '' }
+		pend := if s.has_pending { ' [approval]' } else if s.has_question { ' [question]' } else { '' }
 		out << '${mark} ${i + 1} ${s.title} [${s.agent}] (${s.history.len} msgs)${busy}${pend}'
 	}
 	return out

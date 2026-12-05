@@ -382,6 +382,57 @@ fn run_print(mut cfg config.Config, prompt string, output string) {
 					}
 				}
 			}
+			'question_request' {
+				qs := tools.parse_questions(ev.text) or {
+					eprintln('\nquestion error: ${err.msg()}')
+					replych <- 'cancel'
+					continue
+				}
+				mut answers := [][]string{cap: qs.len}
+				for q in qs {
+					eprintln('\n${q.header}: ${q.question}')
+					for oi, o in q.options {
+						extra := if o.description == '' { '' } else { ' — ${o.description}' }
+						eprintln('  ${oi + 1}. ${o.label}${extra}')
+					}
+					if q.multiple {
+						eprint('Pick numbers comma-separated, or type your own (empty = skip): ')
+					} else {
+						eprint('Pick a number, or type your own (empty = skip): ')
+					}
+					line := os.get_line().trim_space()
+					mut ans := []string{}
+					if line != '' {
+						mut parsed := false
+						if q.options.len > 0 {
+							parts := line.split(',')
+							mut ok_all := true
+							mut tmp := []string{}
+							for p in parts {
+								n := p.trim_space().int()
+								if n < 1 || n > q.options.len {
+									ok_all = false
+									break
+								}
+								tmp << q.options[n - 1].label
+								if !q.multiple && tmp.len > 1 {
+									ok_all = false
+									break
+								}
+							}
+							if ok_all {
+								ans = tmp.clone()
+								parsed = true
+							}
+						}
+						if !parsed {
+							ans = [line]
+						}
+					}
+					answers << ans
+				}
+				replych <- json2.encode(answers)
+			}
 			'turn_done' {
 				if json_mode {
 					println(json2.encode(RunResult{

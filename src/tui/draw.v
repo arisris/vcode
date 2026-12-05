@@ -12,6 +12,30 @@ fn frame(x voidptr) {
 		}
 		app.apply(ev)
 	}
+	// healer: rows must never spin while their turn is over. turn_done /
+	// turn_error already scrub via close_stale_tools, but a misrouted or
+	// missed terminal event used to strand `running…` spinners forever
+	// (mid-transcript orphans with later assistant text after them). Sweep
+	// idle transcripts every frame; busy turns keep their real spinners.
+	if !app.busy {
+		if close_stale_tools(mut app.transcript) {
+			app.open_tool = -1
+			app.open_call = ''
+			app.sync_live_to_active()
+		}
+	}
+	for i in 0 .. app.sessions.len {
+		if !app.sessions[i].busy {
+			if close_stale_tools(mut app.sessions[i].transcript) {
+				app.sessions[i].open_tool = -1
+				app.sessions[i].open_call = ''
+				if i == app.active {
+					app.open_tool = -1
+					app.open_call = ''
+				}
+			}
+		}
+	}
 	app.spin++
 	if app.spin % 60 == 0 {
 		app.git_branch = git_branch()
@@ -150,7 +174,7 @@ fn (mut app App) draw() {
 	}
 	// empty session (no transcript yet): narrow centered box; otherwise full width.
 	empty_now := app.transcript.len == 0 && app.streaming == '' && !app.busy
-		&& !app.has_pending && app.open_tool < 0
+		&& !app.has_pending && !app.has_question && app.open_tool < 0
 	mut bx := 1
 	mut bw := w - 2
 	if empty_now {
@@ -176,11 +200,12 @@ fn (mut app App) draw() {
 		vis_count = 1
 	}
 	mut input_h := vis_count + 3
-	mut view_h := h - 1 - input_h - pending_h - 1
+	question_h := app.question_height()
+	mut view_h := h - 1 - input_h - pending_h - question_h - 1
 	for view_h < 1 && vis_count > 1 {
 		vis_count--
 		input_h = vis_count + 3
-		view_h = h - 1 - input_h - pending_h - 1
+		view_h = h - 1 - input_h - pending_h - question_h - 1
 	}
 	if view_h < 1 {
 		view_h = 1
@@ -191,7 +216,11 @@ fn (mut app App) draw() {
 	// The input border is always drawn identically. The popup is an
 	// open-bottom box: top + sides only, its content sits directly on
 	// the input border — one shared line, no double line, no padding.
-	mut y_div := 1 + view_h + if app.has_pending { pending_h } else { 0 }
+	mut y_div := 1 + view_h + (if app.has_pending { pending_h } else { 0 }) + (if app.has_question {
+		question_h
+	} else {
+		0
+	})
 	if pop_ids.len > 0 {
 		mut max_n := y_div - 1 - 1
 		if max_n < 1 {
@@ -211,46 +240,165 @@ fn (mut app App) draw() {
 	mut comp_h := if pop_ids.len > 0 { pop_n + 1 } else { 0 }
 	mut lines := []string{}
 	mut colors := []ui.Color{}
+	// rich rows carry markdown spans; only rows with spans are painted rich.
+	mut rich := map[int]MdLine{}
+	// bubbles carry a padded background for user messages (row -> geometry)
+	mut bubbles := map[int]Bubble{}
 	app.tool_heads = []ToolHead{}
 	for bi, b in app.transcript {
 		match b.kind {
 			'user' {
-				for wl in wrap(b.body, w - 4) {
-					lines << wl
-					colors << c_user
+				// full-width bubble: accent bar, padded text, and one blank
+				// pad row above/below so the block never hugs the reply.
+				// spans cols 1..w-2 (one quiet column at each edge).
+				mut iw := w - 5
+				if iw < 8 {
+					iw = 8
 				}
+				wrapped := wrap_words(b.body, iw)
+				bbw := w - 2
+				if lines.len > 0 && lines.last() != '' {
+					lines << ''
+					colors << c_dim
+				}
+				for k in 0 .. wrapped.len + 2 {
+					bubbles[lines.len] = Bubble{ x0: 1, w: bbw, bg: c_user_bg }
+					lines << if k == 0 || k == wrapped.len + 1 { '' } else { wrapped[k - 1] }
+					colors << c_bright
+				}
+				lines << ''
+				colors << c_dim
 			}
 			'assistant' {
-				for wl in wrap(b.body, w - 4) {
-					lines << wl
-					colors << ui.Color{ r: 230, g: 230, b: 230 }
+				for ml in app.markdown_block(bi, b.body, w - 4) {
+					rich[lines.len] = ml
+					lines << ml.plain()
+					colors << c_bright
 				}
 				lines << ''
 				colors << c_dim
 			}
 			'tool' {
-				sym := if b.open { '▾' } else { '▸' }
-				hfirst := lines.len
-				for wl in wrap('${sym} ' + b.head, w - 4) {
-					lines << wl
-					colors << c_tool
-				}
-				app.tool_heads << ToolHead{ blk: bi, first: hfirst, last: lines.len }
-				// diff tools (edit/write) render a capped inline diff even
-				// while collapsed; the head click (toggle_tool_at) expands
-				// to the full capped body. Other tools keep the old
-				// behavior: body only when expanded, never capped.
-				if is_diff_tool(b.head) {
-					for dl in render_tool_body(b.head, b.body, b.open) {
-						for wl in wrap('  └ ' + dl.text, w - 4) {
+				if b.tool == '' {
+					// legacy block (saved before one-line summaries): raw head
+					sym := if b.open { '▾' } else { '▸' }
+					hfirst := lines.len
+					for wl in wrap('${sym} ' + b.head, w - 4) {
+						lines << wl
+						colors << c_tool
+					}
+					app.tool_heads << ToolHead{ blk: bi, first: hfirst, last: lines.len }
+					// diff tools (edit/write) render a capped inline diff even
+					// while collapsed; the head click (toggle_tool_at) expands
+					// to the full capped body. Other tools keep the old
+					// behavior: body only when expanded, never capped.
+					if is_diff_tool(b.head) {
+						for dl in render_tool_body(b.head, b.body, b.open) {
+							for wl in wrap('  └ ' + dl.text, w - 4) {
+								lines << wl
+								colors << diff_color(dl.kind)
+							}
+						}
+					} else if b.open {
+						for wl in wrap('  └ ' + b.body, w - 4) {
 							lines << wl
-							colors << diff_color(dl.kind)
+							colors << c_dim
 						}
 					}
-				} else if b.open {
-					for wl in wrap('  └ ' + b.body, w - 4) {
+				} else {
+					// opencode activity group: one collapsed row per run of
+					// adjacent tool blocks (`+ 2 reads`, `+ 3 commands, 1
+					// edit`); click expands to per-tool rows, click again on
+					// a tool row expands its output. Only the run head
+					// renders here — members render under it.
+					mut s := bi
+					for s > 0 && is_group_member(app.transcript[s - 1]) {
+						s--
+					}
+					if bi != s {
+						continue
+					}
+					mut e := bi + 1
+					for e < app.transcript.len && is_group_member(app.transcript[e]) {
+						e++
+					}
+					members := app.transcript[s..e].clone()
+					sid := if app.active >= 0 && app.active < app.sessions.len {
+						app.sessions[app.active].id
+					} else {
+						''
+					}
+					key := '${sid}:${s}'
+					open := app.group_open[key] or { false }
+					active := group_is_active(members)
+					icon := if open {
+						'−'
+					} else if active {
+						spin_frames[app.spin % spin_frames.len]
+					} else {
+						'+'
+					}
+					hfirst := lines.len
+					for wl in wrap(icon + ' ' + group_title(members), w - 4) {
 						lines << wl
 						colors << c_dim
+					}
+					app.tool_heads << ToolHead{ blk: s, first: hfirst, last: lines.len, group: true }
+					if open {
+						for i in s .. e {
+							mb := app.transcript[i]
+							mrunning := mb.status == 'running' || mb.status == 'approval'
+							micon := if mrunning {
+								spin_frames[app.spin % spin_frames.len]
+							} else {
+								tool_row_icon(mb.tool, mb.status)
+							}
+							mtext := tool_row_text(mb)
+							mrow := if micon == '' { mtext } else { micon + ' ' + mtext }
+							mfirst := lines.len
+							for wl in wrap(mrow, w - 4) {
+								lines << wl
+								colors << tool_row_color(mb.tool, mb.status)
+							}
+							app.tool_heads << ToolHead{ blk: i, first: mfirst, last: lines.len }
+							// BlockTool parity: edit/write diffs, completed
+							// todos and answered questions stay visible;
+							// bash shows a 10-line preview collapsed.
+							if is_diff_tool_name(mb.tool) || is_block_tool(mb) {
+								for dl in render_tool_body(mb.tool, mb.body, mb.open) {
+									for wl in wrap('  ' + dl.text, w - 4) {
+										lines << wl
+										colors << diff_color(dl.kind)
+									}
+								}
+							} else if mb.tool == 'bash' {
+								blines := mb.body.split_into_lines()
+								show := if mb.open || blines.len <= 10 {
+									blines
+								} else {
+									blines[..10]
+								}
+								for ln in show {
+									for wl in wrap('  ' + ln, w - 4) {
+										lines << wl
+										colors << c_dim
+									}
+								}
+								if !mb.open && blines.len > 10 {
+									for wl in wrap('  … ${blines.len - 10} more lines — click row to expand', w - 4) {
+										lines << wl
+										colors << c_tool
+									}
+								}
+							} else if mb.open {
+								for dl in render_tool_body(mb.tool, mb.body, true) {
+									for wl in wrap('  ' + dl.text, w - 4) {
+										lines << wl
+										colors << diff_color(dl.kind)
+									}
+								}
+							}
+						}
 					}
 				}
 			}
@@ -269,19 +417,28 @@ fn (mut app App) draw() {
 		}
 	}
 	if app.streaming != '' {
-		for wl in wrap(app.streaming, w - 4) {
-			lines << wl
-			colors << ui.Color{ r: 230, g: 230, b: 230 }
+		for ml in app.markdown_streaming(w - 4) {
+			rich[lines.len] = ml
+			lines << ml.plain()
+			colors << c_bright
 		}
 	}
 	if app.busy && app.streaming == '' && app.open_tool < 0 {
 		lines << spin_frames[app.spin % spin_frames.len] + ' ' + app.status
 		colors << c_dim
 	}
+	// per-row text origin for mouse mapping: user bubbles inset their text
+	// after the accent bar + space; every other row starts at column 2.
+	app.drawn_x = []int{len: lines.len, init: 2}
+	for k, _ in bubbles {
+		if k >= 0 && k < app.drawn_x.len {
+			app.drawn_x[k] = 3
+		}
+	}
 	// empty session: center the input vertically instead of pinning it
 	// to the bottom. The transcript is empty so there is nothing to scroll;
 	// the welcome brand + input float in the middle of the screen.
-	mut is_empty := lines.len == 0 && !app.has_pending
+	mut is_empty := lines.len == 0 && !app.has_pending && !app.has_question
 	if is_empty {
 		y_div = empty_center_y(h, input_h)
 		if y_div < 1 {
@@ -336,8 +493,37 @@ fn (mut app App) draw() {
 		if idx < 0 || idx >= lines.len {
 			break
 		}
+		ml := rich[idx] or { MdLine{} }
+		if b := bubbles[idx] {
+			// paint the padded block first, then the text on top with the
+			// same background (a reset between draws would clear it)
+			ctx.reset()
+			ctx.set_bg_color(b.bg)
+			ctx.set_color(b.bg)
+			app.text(b.x0, 1 + i, ' '.repeat(b.w))
+			ctx.reset()
+			ctx.set_bg_color(b.bg)
+			ctx.set_color(c_user_bar)
+			app.text(b.x0, 1 + i, '▌')
+			if app.row_selected(idx) {
+				app.draw_selected_row_bg(3, 1 + i, lines[idx], colors[idx], idx, b.bg)
+			} else {
+				ctx.reset()
+				ctx.set_bg_color(b.bg)
+				ctx.set_color(colors[idx])
+				app.text(3, 1 + i, lines[idx])
+				ctx.reset()
+			}
+			continue
+		}
 		if app.row_selected(idx) {
-			app.draw_selected_row(1, 1 + i, lines[idx], colors[idx], idx)
+			if ml.spans.len > 0 {
+				app.draw_rich_row(2, 1 + i, ml, idx)
+			} else {
+				app.draw_selected_row(2, 1 + i, lines[idx], colors[idx], idx)
+			}
+		} else if ml.spans.len > 0 {
+			app.draw_spans(2, 1 + i, ml.spans)
 		} else {
 			ctx.set_color(colors[idx])
 			app.text(2, 1 + i, lines[idx])
@@ -499,6 +685,94 @@ fn (mut app App) draw() {
 		ctx.reset()
 		y += pending_h
 	}
+	// question card: opencode-style picker (one question at a time).
+	// options + always-available "type your own answer" row; same
+	// full-width card geometry as the approval card above.
+	if app.has_question && app.question.q_idx >= 0 && app.question.q_idx < app.question.headers.len {
+		st := app.question
+		qi := st.q_idx
+		x0 := 1
+		cw := w - 2
+		iw := cw - 4
+		title := '? ${st.headers[qi]} (${qi + 1}/${st.headers.len})'
+		mut dash_n := cw - 5 - title.runes().len
+		if dash_n < 1 {
+			dash_n = 1
+		}
+		ctx.set_color(c_tool)
+		ctx.bold()
+		app.text(x0, y, '╭─ ${title} ' + '─'.repeat(dash_n) + '╮')
+		ctx.reset()
+		y++
+		for ql in wrap(st.asks[qi], iw) {
+			ctx.set_color(c_tool)
+			app.text(x0, y, '│')
+			app.text(x0 + cw - 1, y, '│')
+			ctx.set_color(c_bright)
+			app.text(x0 + 2, y, ql)
+			ctx.reset()
+			y++
+		}
+		for i, lb in st.labels[qi] {
+			mut row := lb
+			if st.descs[qi].len > i && st.descs[qi][i] != '' {
+				row += ' — ' + st.descs[qi][i]
+			}
+			rs := row.runes()
+			cell := if rs.len > iw - 4 { rs[..iw - 4].string() } else { row }
+			cur := i == st.opt_sel
+			mut pre := '  '
+			if st.multi[qi] {
+				pre = if i < st.picked.len && st.picked[i] { '[x]' } else { '[ ]' }
+				pre += ' '
+			} else if cur {
+				pre = '> '
+			}
+			ctx.set_color(c_tool)
+			app.text(x0, y, '│')
+			app.text(x0 + cw - 1, y, '│')
+			if cur {
+				ctx.bold()
+				ctx.set_color(c_user)
+			} else {
+				ctx.set_color(c_dim)
+			}
+			app.text(x0 + 2, y, pre + cell)
+			ctx.reset()
+			y++
+		}
+		// custom-answer row (always present, opencode parity)
+		cur_c := st.is_custom()
+		crow := 'Type your own answer: ' + st.custom + if cur_c { '▌' } else { '' }
+		ctx.set_color(c_tool)
+		app.text(x0, y, '│')
+		app.text(x0 + cw - 1, y, '│')
+		if cur_c {
+			ctx.bold()
+			ctx.set_color(c_user)
+		} else {
+			ctx.set_color(c_dim)
+		}
+		app.text(x0 + 2, y, crow)
+		ctx.reset()
+		y++
+		hint := if st.multi[qi] {
+			'up/down move · space toggle · type custom · enter confirm · esc cancel'
+		} else {
+			'up/down select · enter answer · type custom · esc cancel'
+		}
+		ctx.set_color(c_tool)
+		app.text(x0, y, '│')
+		app.text(x0 + cw - 1, y, '│')
+		ctx.set_color(c_dim)
+		app.text(x0 + 2, y, hint)
+		ctx.reset()
+		y++
+		ctx.set_color(c_tool)
+		app.text(x0, y, '╰' + '─'.repeat(cw - 2) + '╯')
+		ctx.reset()
+		y++
+	}
 	// completion popup (slash commands or @mention files; same width as
 	// the input box, open bottom: the static input border closes it —
 	// single line, no gap, no padding)
@@ -539,8 +813,11 @@ fn (mut app App) draw() {
 		ctx.reset()
 	}
 	// input box (rounded, opencode-style; grows upward, max max_input_vis rows;
-	// narrow + centered on empty sessions, full-width once there is content)
-	prompt := if app.busy { '· ' } else { '' }
+	// narrow + centered on empty sessions, full-width once there is content).
+	// No busy prefix: the spinner + status line already show activity, and
+	// any prompt glyph here (even ASCII) shifts the text and cursor while
+	// streaming. (The old '·' also rendered 2 cells wide on some terminals.)
+	prompt := ''
 	br := bx + bw - 1
 	itx := bx + 2
 	app.input_y0 = y + 1
@@ -842,7 +1119,137 @@ fn (mut app App) draw_selected_row(x int, y int, line string, fg ui.Color, idx i
 	}
 }
 
+// draw_selected_row_bg is draw_selected_row for bubble rows: unselected parts
+// keep the bubble background, the selected span uses the highlight colors.
+fn (mut app App) draw_selected_row_bg(x int, y int, line string, fg ui.Color, idx int, bg ui.Color) {
+	mut ctx := app.ctx
+	s0, s1 := app.sel_range(idx)
+	if s0 < 0 {
+		ctx.reset()
+		ctx.set_bg_color(bg)
+		ctx.set_color(fg)
+		app.text(x, y, line)
+		ctx.reset()
+		return
+	}
+	rs := line.runes()
+	before := rs[..s0].string()
+	mid := rs[s0..s1].string()
+	after := if s1 < rs.len { rs[s1..].string() } else { '' }
+	if before != '' {
+		ctx.reset()
+		ctx.set_bg_color(bg)
+		ctx.set_color(fg)
+		app.text(x, y, before)
+	}
+	ctx.reset()
+	ctx.set_color(c_sel_fg)
+	ctx.set_bg_color(c_sel_bg)
+	app.text(x + s0, y, mid)
+	if after != '' {
+		ctx.reset()
+		ctx.set_bg_color(bg)
+		ctx.set_color(fg)
+		app.text(x + s1, y, after)
+	}
+	ctx.reset()
+}
+
 // text draws at 0-based coords (term.ui passes them raw to 1-based ANSI CSI).
 fn (mut app App) text(x int, y int, s string) {
 	app.ctx.draw_text(x + 1, y + 1, s)
+}
+
+// markdown_block returns the cached markdown rows for transcript block bi,
+// re-rendering only when the body or the available width changed.
+fn (mut app App) markdown_block(bi int, body string, w int) []MdLine {
+	if bi >= app.md_blocks.len {
+		for _ in app.md_blocks.len .. bi + 1 {
+			app.md_blocks << MdCache{}
+		}
+	}
+	c := app.md_blocks[bi]
+	if c.body == body && c.width == w {
+		return c.lines
+	}
+	out := render_markdown(body, w)
+	app.md_blocks[bi] = MdCache{
+		body:  body
+		width: w
+		lines: out
+	}
+	return out
+}
+
+// markdown_streaming renders the in-flight reply, reusing the previous parse
+// while no new delta or resize has arrived (draw runs every spinner tick).
+fn (mut app App) markdown_streaming(w int) []MdLine {
+	if app.md_stream_src == app.streaming && app.md_stream_w == w {
+		return app.md_stream_out
+	}
+	out := render_markdown(app.streaming, w)
+	app.md_stream_src = app.streaming
+	app.md_stream_w = w
+	app.md_stream_out = out
+	return out
+}
+
+// draw_spans paints one styled markdown row, advancing by rune width.
+fn (mut app App) draw_spans(x int, y int, spans []MdSpan) {
+	mut ctx := app.ctx
+	mut cx := x
+	for sp in spans {
+		if sp.text == '' {
+			continue
+		}
+		ctx.reset()
+		if sp.bold {
+			ctx.bold()
+		}
+		ctx.set_color(sp.fg)
+		app.text(cx, y, sp.text)
+		cx += sp.text.runes().len
+	}
+	ctx.reset()
+}
+
+// draw_rich_row paints a styled row with a selection range applied on top:
+// selected cells use the highlight colors, the rest keeps markdown styling.
+fn (mut app App) draw_rich_row(x int, y int, ml MdLine, idx int) {
+	s0, s1 := app.sel_range(idx)
+	if s0 < 0 {
+		app.draw_spans(x, y, ml.spans)
+		return
+	}
+	mut ctx := app.ctx
+	mut pos := 0
+	for sp in ml.spans {
+		rs := sp.text.runes()
+		mut i := 0
+		for i < rs.len {
+			at := pos + i
+			in_sel := at >= s0 && at < s1
+			mut j := i + 1
+			for j < rs.len {
+				if ((pos + j) >= s0 && (pos + j) < s1) != in_sel {
+					break
+				}
+				j++
+			}
+			ctx.reset()
+			if in_sel {
+				ctx.set_color(c_sel_fg)
+				ctx.set_bg_color(c_sel_bg)
+			} else {
+				if sp.bold {
+					ctx.bold()
+				}
+				ctx.set_color(sp.fg)
+			}
+			app.text(x + at, y, rs[i..j].string())
+			i = j
+		}
+		pos += rs.len
+	}
+	ctx.reset()
 }

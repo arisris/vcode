@@ -37,7 +37,7 @@ pub fn (mut h McpHandle) connect_remote() {
 fn (mut h McpHandle) remote_rpc(method string, params string, timeout_s int) !json2.Any {
 	id := h.next_id
 	h.next_id++
-	body := '{"jsonrpc":"2.0","id":${id},"method":${json2.encode(method)},"params":${params}}'
+	body := rpc_request(id, method, params).trim_space()
 	mut hdr := http.new_header()
 	hdr.add(.content_type, 'application/json')
 	hdr.add_custom('Accept', 'application/json, text/event-stream') or {}
@@ -75,7 +75,7 @@ fn (mut h McpHandle) remote_rpc(method string, params string, timeout_s int) !js
 fn (mut h McpHandle) remote_notify(method string, params string) {
 	id := h.next_id
 	h.next_id++
-	body := '{"jsonrpc":"2.0","method":${json2.encode(method)},"params":${params}}'
+	body := rpc_notification(method, params).trim_space()
 	_ = id
 	mut hdr := http.new_header()
 	hdr.add(.content_type, 'application/json')
@@ -108,7 +108,7 @@ fn (mut h McpHandle) remote_call(tool string, args_json string) (string, bool) {
 	if !args.starts_with('{') {
 		return 'mcp ${display_name(h.name, tool)}: arguments must be a JSON object', true
 	}
-	params := '{"name":${json2.encode(tool)},"arguments":${args}}'
+	params := tool_call_params_of(tool, args)
 	timeout := if h.conf.timeout_s > 0 { h.conf.timeout_s } else { 30 }
 	res := h.remote_rpc('tools/call', params, timeout) or {
 		return 'mcp ${display_name(h.name, tool)}: ${err.msg()}', true

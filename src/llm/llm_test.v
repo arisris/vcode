@@ -1,5 +1,7 @@
 module llm
 
+import json2
+
 struct Box {
 mut:
 	items []string
@@ -88,4 +90,70 @@ fn test_request_encoding() {
 	])
 	assert rbody.contains('"input"')
 	assert rbody.contains('"function_call_output"') == false
+}
+
+fn body_parses(body string) bool {
+	_ = json2.decode[json2.Any](body) or { return false }
+	return true
+}
+
+// A malformed tool-call arguments fragment in history (quirky provider,
+// truncated stream, debug repr) must never poison the whole request body:
+// encode falls back to {} and the body stays valid JSON.
+fn test_malformed_args_never_break_body() {
+	for bad in ['{"path":', "{'path': 'x'}", 'not json at all', '[1,2]', ''] {
+		msgs := [
+			Message{role: 'user', content: 'Halo'},
+			Message{
+				role: 'assistant'
+				tool_calls: [ToolCall{id: '1', name: 'read', arguments: bad}]
+			},
+			Message{role: 'tool', content: 'x', tool_call_id: '1'},
+		]
+		assert body_parses(encode_chat_body('m', msgs, []))
+		assert body_parses(encode_responses_body('m', msgs, []))
+	}
+	// valid object args pass through untouched
+	msgs := [
+		Message{
+			role: 'assistant'
+			tool_calls: [ToolCall{id: '1', name: 'read', arguments: '{"path":"x"}'}]
+		},
+	]
+	assert encode_chat_body('m', msgs, []).contains('{"path":"x"}')
+	// result() normalizes too, so stored history stays clean
+	mut acc := Acc{
+		on_text: fn (_ string) {}
+		on_tool: fn (_ ToolCall) {}
+	}
+	acc.calls['k'] = &CallAcc{
+		id:        '1'
+		name:      'read'
+		arguments: '{"path":'
+	}
+	acc.order << 'k'
+	res := acc.result()!
+	assert res.tool_calls[0].arguments == '{}'
+}
+
+// A broken tool schema degrades to an empty object schema, not a 400.
+fn test_bad_schema_falls_back() {
+	defs := [ToolDef{name: 'bogus', description: 'b', parameters: '{"type":'}]
+	msgs := [Message{role: 'user', content: 'Halo'}]
+	assert body_parses(encode_chat_body('m', msgs, defs))
+	assert body_parses(encode_responses_body('m', msgs, defs))
+}
+
+// Tricky content (invalid UTF-8, control chars, emoji) must survive the
+// body intact: esc() escapes, never emits raw bytes.
+fn test_tricky_content_round_trips() {
+	tricky := 'bad \xff byte, nul \x00, ctrl \x01, euro €, split \xe2\x82 tail'
+	msgs := [Message{role: 'user', content: tricky}]
+	body := encode_chat_body('m', msgs, [])
+	dec := json2.decode[json2.Any](body) or { panic('body invalid: ${err.msg()}') }
+	m := dec as map[string]json2.Any
+	arr := m['messages'] or { panic('no messages') }
+	items := arr as []json2.Any
+	first := (items[0] as map[string]json2.Any)['content'] or { panic('no content') }
+	assert first.str() == tricky
 }

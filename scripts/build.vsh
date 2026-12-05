@@ -57,7 +57,7 @@ fn task_prod() {
 }
 
 fn task_test() {
-	run('${vbin} test src/tui/ src/llm/ src/tools/ src/agent/ src/config/ src/mcp/')
+	run('${vbin} test src/common/ src/schema/ src/tui/ src/llm/ src/tools/ src/agent/ src/config/ src/mcp/')
 }
 
 fn wait_for_port(port string) bool {

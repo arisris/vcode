@@ -1,6 +1,7 @@
 module agent
 
 import config
+import json2
 import llm
 import mcp
 import os
@@ -139,6 +140,10 @@ pub fn (mut ag Agent) run_turn(prompt string) {
 			evch <- UiEvent{ kind: 'text_delta', text: s, sid: sid }
 		}, fn [evch, sid] (tc llm.ToolCall) {
 			evch <- UiEvent{ kind: 'tool_announce', tool: tc.name, detail: preview(tc.arguments, 160), call_id: tc.id, sid: sid }
+			// Big calls (write with full file content) stream arguments for a
+			// long time with no text deltas; without this the status sits on
+			// 'thinking...' and looks hung. The transcript row already spins.
+			evch <- UiEvent{ kind: 'status', text: 'receiving ${tc.name}…', sid: sid }
 		}) or {
 			ag.evch <- UiEvent{ kind: 'turn_error', text: err.msg(), sid: sid }
 			return
@@ -154,6 +159,7 @@ pub fn (mut ag Agent) run_turn(prompt string) {
 			content:    res.text
 			tool_calls: res.tool_calls
 		}
+		ai := hist.len - 1
 		for tc in res.tool_calls {
 			out := ag.run_tool(tc)
 			hist << llm.Message{
@@ -161,6 +167,13 @@ pub fn (mut ag Agent) run_turn(prompt string) {
 				content:      out
 				tool_call_id: tc.id
 			}
+		}
+		// Recorded args stay small: full file contents (write/edit) are only
+		// needed for execution above. History is re-sent on every later turn,
+		// so verbatim multi-KB contents make each subsequent request slower.
+		for j in 0 .. hist[ai].tool_calls.len {
+			t := hist[ai].tool_calls[j]
+			hist[ai].tool_calls[j].arguments = tools.shrink_history_args(t.name, t.arguments)
 		}
 	}
 	hist << llm.Message{ role: 'assistant', content: '(stopped after ${ag.max_steps} steps)' }
@@ -176,6 +189,12 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 		text:    preview(tc.arguments, 300)
 		call_id: tc.id
 		sid:     sid
+	}
+	// question is interactive (opencode parity): it blocks on user answers
+	// via the UI, never on the allow/ask/deny policy. Invalid payloads fall
+	// back to a model-facing error so the agent can retry.
+	if tc.name == 'question' && tools.allows(ag.def().tools, 'question') {
+		return ag.run_question_tool(tc)
 	}
 	// subagent delegation (primaries only, never nested)
 	if tc.name == 'subagent' {
@@ -207,7 +226,7 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 		ag.evch <- UiEvent{
 			kind:    'approval_request'
 			tool:    tc.name
-			detail:  preview(tc.arguments, 300)
+			detail:  tools.approval_detail(tc.name, tc.arguments)
 			call_id: tc.id
 			sid:     sid
 		}
@@ -248,11 +267,89 @@ fn (mut ag Agent) run_tool(tc llm.ToolCall) string {
 	if r.is_error {
 		out = 'error: ' + out
 	}
+	// Transcript-only rich bodies (opencode BlockTool parity): history keeps
+	// the lean confirmation line while the transcript shows the actual change.
+	mut text := preview(r.output, 500)
+	if !r.is_error {
+		if tc.name == 'edit' {
+			old_s := tools.arg_str(tc.arguments, 'old_string')
+			new_s := tools.arg_str(tc.arguments, 'new_string')
+			if old_s != '' || new_s != '' {
+				text = tools.preview_diff(old_s, new_s)
+			}
+		}
+		if tc.name == 'write' {
+			text = tools.write_preview_body(tc.arguments, preview(r.output, 500))
+		}
+	}
 	ag.evch <- UiEvent{
 		kind:    'tool_result'
 		tool:    tc.name
-		text:    preview(r.output, 500)
+		text:    text
 		detail:  if r.is_error { 'failed' } else { 'ok' }
+		call_id: tc.id
+		sid:     sid
+	}
+	return out
+}
+
+// run_question_tool executes the interactive `question` tool (opencode
+// parity). It sends the validated payload to the UI, blocks on replych for
+// the user's answers, and returns model-facing content in opencode's
+// toModelContent shape. Dismissal is ordinary feedback (the model
+// continues); only invalid payloads are errors for retry.
+fn (mut ag Agent) run_question_tool(tc llm.ToolCall) string {
+	sid := ag.sid
+	qs := tools.parse_questions(tc.arguments) or {
+		res := err.msg()
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'question'
+			text:    res
+			detail:  'failed'
+			call_id: tc.id
+			sid:     sid
+		}
+		return 'error: ' + res
+	}
+	ag.evch <- UiEvent{
+		kind:    'question_request'
+		tool:    'question'
+		text:    tc.arguments
+		call_id: tc.id
+		sid:     sid
+	}
+	reply := <-ag.replych
+	if reply == 'cancel' || reply.trim_space() == '' {
+		res := 'user dismissed the question'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'question'
+			text:    res
+			detail:  'cancelled'
+			call_id: tc.id
+			sid:     sid
+		}
+		return res
+	}
+	answers := json2.decode[[][]string](reply) or {
+		res := 'question: invalid answers payload'
+		ag.evch <- UiEvent{
+			kind:    'tool_result'
+			tool:    'question'
+			text:    res
+			detail:  'failed'
+			call_id: tc.id
+			sid:     sid
+		}
+		return 'error: ' + res
+	}
+	out := tools.format_question_answers(qs, answers)
+	ag.evch <- UiEvent{
+		kind:    'tool_result'
+		tool:    'question'
+		text:    preview(out, 500)
+		detail:  'answered'
 		call_id: tc.id
 		sid:     sid
 	}
@@ -281,7 +378,7 @@ fn (mut ag Agent) run_mcp_tool(tc llm.ToolCall) string {
 		ag.evch <- UiEvent{
 			kind:    'approval_request'
 			tool:    display
-			detail:  preview(tc.arguments, 300)
+			detail:  tools.approval_detail(tc.name, tc.arguments)
 			call_id: tc.id
 			sid:     sid
 		}
@@ -405,9 +502,14 @@ fn (mut ag Agent) run_subagent_tool(tc llm.ToolCall) string {
 			break
 		}
 		hist << llm.Message{ role: 'assistant', content: res.text, tool_calls: res.tool_calls }
+		cai := hist.len - 1
 		for ctc in res.tool_calls {
 			out := child.run_tool(ctc)
 			hist << llm.Message{ role: 'tool', content: out, tool_call_id: ctc.id }
+		}
+		for j in 0 .. hist[cai].tool_calls.len {
+			t := hist[cai].tool_calls[j]
+			hist[cai].tool_calls[j].arguments = tools.shrink_history_args(t.name, t.arguments)
 		}
 	}
 	ag.allow_always = child.allow_always.clone()

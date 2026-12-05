@@ -1,8 +1,9 @@
 module llm
 
+import common
 import json2
 import net.http
-import strings
+import os
 import time
 
 // Message is one turn of conversation history (chat-completions shape;
@@ -48,38 +49,41 @@ pub mut:
 	api string
 }
 
-fn esc(s string) string {
-	return json2.encode(s)
-}
-
-// --- tolerant Any navigation (as_map/as_array coerce, so check presence first) ---
-
-fn any_map(v json2.Any) map[string]json2.Any {
-	match v {
-		map[string]json2.Any {
-			return v
-		}
-		else {
-			return {}
+// json_raw_or returns raw when it parses as JSON (optionally requiring a
+// top-level object), else fallback. Request bodies embed tool arguments and
+// schemas raw; a malformed fragment — quirky provider output, a `.str()`
+// debug repr, truncated streaming args landing in history — must never
+// poison the whole request (the server answers 400 "Invalid JSON body").
+fn json_raw_or(raw string, fallback string, require_obj bool) string {
+	t := raw.trim_space()
+	if t == '' {
+		return fallback
+	}
+	dec := json2.decode[json2.Any](t) or { return fallback }
+	if require_obj {
+		match dec {
+			map[string]json2.Any {
+				return t
+			}
+			else {
+				return fallback
+			}
 		}
 	}
+	return t
 }
 
-fn any_arr(v json2.Any) []json2.Any {
-	match v {
-		[]json2.Any {
-			return v
-		}
-		else {
-			return []
-		}
-	}
+// args_or_empty validates tool-call arguments (the API requires an object).
+fn args_or_empty(args string) string {
+	return json_raw_or(args, '{}', true)
 }
 
-fn get_str(m map[string]json2.Any, k string) string {
-	v := m[k] or { return '' }
-	return v.str()
+// params_or_empty validates a tool schema (any JSON value goes).
+fn params_or_empty(params string) string {
+	return json_raw_or(params, '{"type":"object","properties":{}}', false)
 }
+
+// --- tolerant Any navigation: see common.any_map/any_arr/get_str ---
 
 fn short_body(body string) string {
 	t := body.trim_space()
@@ -89,110 +93,238 @@ fn short_body(body string) string {
 	return t
 }
 
-// --- request encoding (manual builders; parameters embedded raw) ---
+// --- request encoding (typed structs + RawJson; no manual JSON strings) ---
 
-fn encode_tool_call(tc ToolCall) string {
-	args := if tc.arguments == '' { '{}' } else { tc.arguments }
-	return '{"id":${esc(tc.id)},"type":"function","function":{"name":${esc(tc.name)},"arguments":${args}}}'
+// WireChatFunc is the `function` object inside a chat tool_call.
+struct WireChatFunc {
+	name      string
+	arguments common.RawJson
 }
 
-fn encode_message(m Message) string {
-	return match m.role {
-		'tool' {
-			'{"role":"tool","tool_call_id":${esc(m.tool_call_id)},"content":${esc(m.content)}}'
-		}
-		'assistant' {
-			if m.tool_calls.len > 0 {
-				mut tcs := []string{cap: m.tool_calls.len}
-				for tc in m.tool_calls {
-					tcs << encode_tool_call(tc)
-				}
-				'{"role":"assistant","content":${esc(m.content)},"tool_calls":[${tcs.join(',')}]}'
-			} else {
-				'{"role":"assistant","content":${esc(m.content)}}'
-			}
-		}
-		else {
-			'{"role":${esc(m.role)},"content":${esc(m.content)}}'
+// WireChatCall is one entry of `tool_calls` on the chat wire.
+struct WireChatCall {
+	id       string
+	kind     string @[json: 'type']
+	function WireChatFunc
+}
+
+// WireChatMsg is the chat wire shape of Message.
+struct WireChatMsg {
+	role         string
+	content      string
+	tool_calls   []WireChatCall @[json: 'tool_calls'; omitempty]
+	tool_call_id string         @[json: 'tool_call_id'; omitempty]
+}
+
+// WireChatToolFunc holds name/description/schema for a chat tool.
+struct WireChatToolFunc {
+	name        string
+	description string
+	parameters  common.RawJson
+}
+
+// WireChatTool is one entry of `tools` on the chat wire.
+struct WireChatTool {
+	kind     string @[json: 'type']
+	function WireChatToolFunc
+}
+
+// ChatRequest is the full `/chat/completions` request body.
+struct ChatRequest {
+	model    string
+	stream   bool
+	messages []WireChatMsg
+	tools    []WireChatTool
+}
+
+// WireRespTool is one entry of `tools` on the responses wire.
+struct WireRespTool {
+	kind        string @[json: 'type']
+	name        string
+	description string
+	parameters  common.RawJson
+}
+
+// WireRespFuncCall is a `function_call` input item.
+struct WireRespFuncCall {
+	kind      string @[json: 'type']
+	call_id   string @[json: 'call_id']
+	name      string
+	arguments common.RawJson
+}
+
+// WireRespFuncOutput is a `function_call_output` input item.
+struct WireRespFuncOutput {
+	kind    string @[json: 'type']
+	call_id string @[json: 'call_id']
+	output  string
+}
+
+// WireRespRole is a plain `{role,content}` input item.
+struct WireRespRole {
+	role    string
+	content string
+}
+
+// ResponsesRequest is the full `/responses` request body.
+struct ResponsesRequest {
+	model  string
+	stream bool
+	input  []common.RawJson
+	tools  []WireRespTool
+}
+
+// raw_args validates tool-call arguments (the API requires an object).
+fn raw_args(args string) common.RawJson {
+	return common.new_raw(common.raw_or(args, '{}'))
+}
+
+// raw_params validates a tool schema (any JSON value goes).
+fn raw_params(params string) common.RawJson {
+	return common.new_raw(common.raw_or(params, '{"type":"object","properties":{}}'))
+}
+
+fn wire_tool_call(tc ToolCall) WireChatCall {
+	return WireChatCall{
+		id:       tc.id
+		kind:     'function'
+		function: WireChatFunc{
+			name:      tc.name
+			arguments: raw_args(tc.arguments)
 		}
 	}
 }
 
-fn encode_chat_tool(t ToolDef) string {
-	params := if t.parameters == '' { '{"type":"object","properties":{}}' } else { t.parameters }
-	return '{"type":"function","function":{"name":${esc(t.name)},"description":${esc(t.description)},"parameters":${params}}}'
+fn wire_message(m Message) WireChatMsg {
+	mut tcs := []WireChatCall{cap: m.tool_calls.len}
+	for tc in m.tool_calls {
+		tcs << wire_tool_call(tc)
+	}
+	return WireChatMsg{
+		role:         m.role
+		content:      m.content
+		tool_calls:   tcs
+		tool_call_id: m.tool_call_id
+	}
+}
+
+fn wire_chat_tool(t ToolDef) WireChatTool {
+	return WireChatTool{
+		kind:     'function'
+		function: WireChatToolFunc{
+			name:        t.name
+			description: t.description
+			parameters:  raw_params(t.parameters)
+		}
+	}
 }
 
 fn encode_chat_body(model string, messages []Message, tools []ToolDef) string {
-	mut sb := strings.new_builder(4096)
-	sb.write_string('{"model":')
-	sb.write_string(esc(model))
-	sb.write_string(',"stream":true,"messages":[')
-	for i, m in messages {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		sb.write_string(encode_message(m))
+	mut wm := []WireChatMsg{cap: messages.len}
+	for m in messages {
+		wm << wire_message(m)
 	}
-	sb.write_string('],"tools":[')
-	for i, t in tools {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		sb.write_string(encode_chat_tool(t))
+	mut wt := []WireChatTool{cap: tools.len}
+	for t in tools {
+		wt << wire_chat_tool(t)
 	}
-	sb.write_string(']}')
-	return sb.str()
+	return json2.encode(ChatRequest{
+		model:    model
+		stream:   true
+		messages: wm
+		tools:    wt
+	})
 }
 
-fn encode_responses_tool(t ToolDef) string {
-	params := if t.parameters == '' { '{"type":"object","properties":{}}' } else { t.parameters }
-	return '{"type":"function","name":${esc(t.name)},"description":${esc(t.description)},"parameters":${params}}'
-}
-
+// encode_responses_input renders one Message as 0..N input items (comma-joined).
 fn encode_responses_input(m Message) string {
 	if m.role == 'tool' {
-		return '{"type":"function_call_output","call_id":${esc(m.tool_call_id)},"output":${esc(m.content)}}'
+		return json2.encode(WireRespFuncOutput{
+			kind:    'function_call_output'
+			call_id: m.tool_call_id
+			output:  m.content
+		})
 	}
 	if m.role == 'assistant' {
 		if m.tool_calls.len > 0 {
 			mut parts := []string{}
 			if m.content != '' {
-				parts << '{"role":"assistant","content":${esc(m.content)}}'
+				parts << json2.encode(WireRespRole{
+					role:    'assistant'
+					content: m.content
+				})
 			}
 			for tc in m.tool_calls {
-				args := if tc.arguments == '' { '{}' } else { tc.arguments }
-				parts << '{"type":"function_call","call_id":${esc(tc.id)},"name":${esc(tc.name)},"arguments":${args}}'
+				parts << json2.encode(WireRespFuncCall{
+					kind:      'function_call'
+					call_id:   tc.id
+					name:      tc.name
+					arguments: raw_args(tc.arguments)
+				})
 			}
 			return parts.join(',')
 		}
-		return '{"role":"assistant","content":${esc(m.content)}}'
+		return json2.encode(WireRespRole{
+			role:    'assistant'
+			content: m.content
+		})
 	}
-	return '{"role":${esc(m.role)},"content":${esc(m.content)}}'
+	return json2.encode(WireRespRole{
+		role:    m.role
+		content: m.content
+	})
 }
 
 fn encode_responses_body(model string, messages []Message, tools []ToolDef) string {
-	mut sb := strings.new_builder(4096)
-	sb.write_string('{"model":')
-	sb.write_string(esc(model))
-	sb.write_string(',"stream":true,"input":[')
-	mut first := true
+	mut wt := []WireRespTool{cap: tools.len}
+	for t in tools {
+		wt << WireRespTool{
+			kind:        'function'
+			name:        t.name
+			description: t.description
+			parameters:  raw_params(t.parameters)
+		}
+	}
+	// Responses `input` is heterogeneous; encode each item then embed raw
+	// so the 1→N assistant expansion stays intact without manual escaping.
+	mut items := []common.RawJson{}
 	for m in messages {
-		if !first {
-			sb.write_string(',')
+		if m.role == 'assistant' && m.tool_calls.len > 0 {
+			if m.content != '' {
+				items << common.new_raw(json2.encode(WireRespRole{
+					role:    'assistant'
+					content: m.content
+				}))
+			}
+			for tc in m.tool_calls {
+				items << common.new_raw(json2.encode(WireRespFuncCall{
+					kind:      'function_call'
+					call_id:   tc.id
+					name:      tc.name
+					arguments: raw_args(tc.arguments)
+				}))
+			}
+			continue
 		}
-		sb.write_string(encode_responses_input(m))
-		first = false
-	}
-	sb.write_string('],"tools":[')
-	for i, t in tools {
-		if i > 0 {
-			sb.write_string(',')
+		if m.role == 'tool' {
+			items << common.new_raw(json2.encode(WireRespFuncOutput{
+				kind:    'function_call_output'
+				call_id: m.tool_call_id
+				output:  m.content
+			}))
+			continue
 		}
-		sb.write_string(encode_responses_tool(t))
+		items << common.new_raw(json2.encode(WireRespRole{
+			role:    m.role
+			content: m.content
+		}))
 	}
-	sb.write_string(']}')
-	return sb.str()
+	return json2.encode(ResponsesRequest{
+		model:  model
+		stream: true
+		input:  items
+		tools:  wt
+	})
 }
 
 // --- streaming accumulator ---
@@ -240,7 +372,11 @@ fn (mut a Acc) call_for(key string) &CallAcc {
 
 fn (mut a Acc) maybe_fire(key string) {
 	mut c := a.calls[key] or { return }
-	if !c.fired && c.name != '' {
+	// Never announce with an empty id: the TUI matches rows by call_id, so
+	// an empty-id announce creates an orphan `Reading file…` row that later
+	// tool_args/tool_result (with the real id) can never match. Wait for the
+	// id chunk; the per-chunk call sites re-invoke this once it arrives.
+	if !c.fired && c.name != '' && c.id != '' {
 		c.fired = true
 		if f := a.on_tool {
 			f(ToolCall{ id: c.id, name: c.name, arguments: '' })
@@ -253,38 +389,41 @@ fn (mut a Acc) add_full_call(id string, name string, args string) {
 		return
 	}
 	key := 'full-${a.order.len}'
+	// Keep announce + result ids identical even when the provider omits the
+	// wire id: an empty announce id is unmatchable in the TUI (see above).
+	cid := if id != '' { id } else { key }
 	a.calls[key] = &CallAcc{
-		id:        id
+		id:        cid
 		name:      name
 		arguments: args
 	}
 	a.order << key
 	if f := a.on_tool {
-		f(ToolCall{ id: id, name: name, arguments: '' })
+		f(ToolCall{ id: cid, name: name, arguments: '' })
 	}
 }
 
 fn (mut a Acc) handle_chat_data(obj map[string]json2.Any) {
 	choices_v := obj['choices'] or { return }
-	arr := any_arr(choices_v)
+	arr := common.any_arr(choices_v)
 	if arr.len == 0 {
 		return
 	}
-	first := any_map(arr[0])
+	first := common.any_map(arr[0])
 	// non-streaming shape has 'message', streaming has 'delta'
 	if msg_v := first['message'] {
-		mm := any_map(msg_v)
+		mm := common.any_map(msg_v)
 		if mm.len > 0 {
-			a.emit_text(get_str(mm, 'content'))
+			a.emit_text(common.get_str(mm, 'content'))
 			if tcs_v := mm['tool_calls'] {
-				for tc in any_arr(tcs_v) {
-					tm := any_map(tc)
+				for tc in common.any_arr(tcs_v) {
+					tm := common.any_map(tc)
 					if tm.len == 0 {
 						continue
 					}
 					fnv := tm['function'] or { continue }
-					fm := any_map(fnv)
-					a.add_full_call(get_str(tm, 'id'), get_str(fm, 'name'), get_str(fm,
+					fm := common.any_map(fnv)
+					a.add_full_call(common.get_str(tm, 'id'), common.get_str(fm, 'name'), common.get_str(fm,
 						'arguments'))
 				}
 			}
@@ -292,18 +431,18 @@ fn (mut a Acc) handle_chat_data(obj map[string]json2.Any) {
 		}
 	}
 	delta_v := first['delta'] or { return }
-	dm := any_map(delta_v)
+	dm := common.any_map(delta_v)
 	if dm.len == 0 {
 		return
 	}
-	a.emit_text(get_str(dm, 'content'))
+	a.emit_text(common.get_str(dm, 'content'))
 	if tcs_v := dm['tool_calls'] {
-		for tc in any_arr(tcs_v) {
-			tm := any_map(tc)
+		for tc in common.any_arr(tcs_v) {
+			tm := common.any_map(tc)
 			if tm.len == 0 {
 				continue
 			}
-			idx := get_str(tm, 'index')
+			idx := common.get_str(tm, 'index')
 			key := 'chat-${idx}'
 			mut c := a.call_for(key)
 			if nid := tm['id'] {
@@ -312,7 +451,7 @@ fn (mut a Acc) handle_chat_data(obj map[string]json2.Any) {
 				}
 			}
 			if fnv := tm['function'] {
-				fm := any_map(fnv)
+				fm := common.any_map(fnv)
 				if n := fm['name'] {
 					s := n.str()
 					if s != '' && c.name == '' {
@@ -329,50 +468,50 @@ fn (mut a Acc) handle_chat_data(obj map[string]json2.Any) {
 }
 
 fn (mut a Acc) handle_responses_data(obj map[string]json2.Any) {
-	typ := get_str(obj, 'type')
+	typ := common.get_str(obj, 'type')
 	match typ {
 		'response.output_text.delta' {
-			a.emit_text(get_str(obj, 'delta'))
+			a.emit_text(common.get_str(obj, 'delta'))
 		}
 		'response.output_item.added' {
 			if item := obj['item'] {
-				im := any_map(item)
-				if get_str(im, 'type') == 'function_call' {
-					iid := get_str(im, 'id')
+				im := common.any_map(item)
+				if common.get_str(im, 'type') == 'function_call' {
+					iid := common.get_str(im, 'id')
 					if iid == '' {
 						return
 					}
 					mut c := a.call_for('rsp-${iid}')
-					c.id = get_str(im, 'call_id')
+					c.id = common.get_str(im, 'call_id')
 					if c.id == '' {
 						c.id = iid
 					}
-					c.name = get_str(im, 'name')
+					c.name = common.get_str(im, 'name')
 					a.maybe_fire('rsp-${iid}')
 				}
 			}
 		}
 		'response.function_call_arguments.delta' {
-			iid := get_str(obj, 'item_id')
+			iid := common.get_str(obj, 'item_id')
 			if iid == '' {
 				return
 			}
 			mut c := a.call_for('rsp-${iid}')
-			c.arguments += get_str(obj, 'delta')
+			c.arguments += common.get_str(obj, 'delta')
 			a.maybe_fire('rsp-${iid}')
 		}
 		'response.output_item.done' {
 			if item := obj['item'] {
-				im := any_map(item)
-				if get_str(im, 'type') == 'function_call' {
-					iid := get_str(im, 'id')
+				im := common.any_map(item)
+				if common.get_str(im, 'type') == 'function_call' {
+					iid := common.get_str(im, 'id')
 					key := if iid != '' { 'rsp-${iid}' } else { 'rsp-done-${a.order.len}' }
 					mut c := a.call_for(key)
 					if c.id == '' {
-						c.id = get_str(im, 'call_id')
+						c.id = common.get_str(im, 'call_id')
 					}
 					if c.name == '' {
-						c.name = get_str(im, 'name')
+						c.name = common.get_str(im, 'name')
 					}
 					if full := im['arguments'] {
 						s := full.str()
@@ -381,10 +520,10 @@ fn (mut a Acc) handle_responses_data(obj map[string]json2.Any) {
 						}
 					}
 					a.maybe_fire(key)
-				} else if get_str(im, 'type') == 'message' {
+				} else if common.get_str(im, 'type') == 'message' {
 					if content := im['content'] {
-						for part in any_arr(content) {
-							a.emit_text(get_str(any_map(part), 'text'))
+						for part in common.any_arr(content) {
+							a.emit_text(common.get_str(common.any_map(part), 'text'))
 						}
 					}
 				}
@@ -392,19 +531,19 @@ fn (mut a Acc) handle_responses_data(obj map[string]json2.Any) {
 		}
 		'response.completed' {
 			if resp := obj['response'] {
-				rm := any_map(resp)
+				rm := common.any_map(resp)
 				if out := rm['output'] {
-					for item in any_arr(out) {
-						im := any_map(item)
-						if get_str(im, 'type') == 'function_call' {
-							iid := get_str(im, 'id')
+					for item in common.any_arr(out) {
+						im := common.any_map(item)
+						if common.get_str(im, 'type') == 'function_call' {
+							iid := common.get_str(im, 'id')
 							key := if iid != '' { 'rsp-${iid}' } else { 'rsp-c-${a.order.len}' }
 							mut c := a.call_for(key)
 							if c.id == '' {
-								c.id = get_str(im, 'call_id')
+								c.id = common.get_str(im, 'call_id')
 							}
 							if c.name == '' {
-								c.name = get_str(im, 'name')
+								c.name = common.get_str(im, 'name')
 							}
 							if full := im['arguments'] {
 								s := full.str()
@@ -420,9 +559,9 @@ fn (mut a Acc) handle_responses_data(obj map[string]json2.Any) {
 			a.done = true
 		}
 		'response.failed', 'error' {
-			a.err_msg = get_str(obj, 'message')
+			a.err_msg = common.get_str(obj, 'message')
 			if a.err_msg == '' {
-				a.err_msg = get_str(obj, 'error')
+				a.err_msg = common.get_str(obj, 'error')
 			}
 			if a.err_msg == '' {
 				a.err_msg = 'model request failed (${typ})'
@@ -457,7 +596,7 @@ fn (mut a Acc) feed(chunk_str string) {
 			continue
 		}
 		obj := json2.decode[json2.Any](payload) or { continue }
-		om := any_map(obj)
+		om := common.any_map(obj)
 		if om.len == 0 {
 			continue
 		}
@@ -483,24 +622,24 @@ fn (mut a Acc) finalize_non_stream(body string) {
 		return
 	}
 	obj := json2.decode[json2.Any](trimmed) or { return }
-	om := any_map(obj)
+	om := common.any_map(obj)
 	if om.len == 0 {
 		return
 	}
 	if a.is_responses {
 		if out := om['output'] {
-			for item in any_arr(out) {
-				im := any_map(item)
-				match get_str(im, 'type') {
+			for item in common.any_arr(out) {
+				im := common.any_map(item)
+				match common.get_str(im, 'type') {
 					'message' {
 						if content := im['content'] {
-							for part in any_arr(content) {
-								a.emit_text(get_str(any_map(part), 'text'))
+							for part in common.any_arr(content) {
+								a.emit_text(common.get_str(common.any_map(part), 'text'))
 							}
 						}
 					}
 					'function_call' {
-						a.add_full_call(get_str(im, 'call_id'), get_str(im, 'name'), get_str(im,
+						a.add_full_call(common.get_str(im, 'call_id'), common.get_str(im, 'name'), common.get_str(im,
 							'arguments'))
 					}
 					else {}
@@ -522,13 +661,31 @@ fn (mut a Acc) result() !TurnResult {
 		if c.name == '' && c.arguments == '' {
 			continue
 		}
-		args := if c.arguments == '' { '{}' } else { c.arguments }
-		calls << ToolCall{ id: c.id, name: c.name, arguments: args }
+		args := args_or_empty(c.arguments)
+		// An id that never arrived (provider omitted it and maybe_fire
+		// correctly withheld the announce) still needs a stable non-empty
+		// id so tool_args/tool_result match each other in the TUI. The
+		// accumulator key is unique per call, so reuse it as fallback.
+		cid := if c.id != '' { c.id } else { key }
+		calls << ToolCall{ id: cid, name: c.name, arguments: args }
 	}
 	return TurnResult{ text: a.text, tool_calls: calls }
 }
 
+// dump_req writes the outgoing request body to /tmp when VCODE_DUMP_REQ=1,
+// for diagnosing provider 400s (which body exactly did the server reject).
+// Headers are never logged, so the API key can't leak.
+fn dump_req(url string, body string) {
+	if os.getenv('VCODE_DUMP_REQ') != '1' {
+		return
+	}
+	path := '/tmp/vcode_req_${time.now().unix_nano()}.json'
+	os.write_file(path, '// POST ' + url + '\n' + body) or { return }
+	eprintln('(request dumped to ' + path + ')')
+}
+
 fn do_stream(url string, api_key string, body string, timeout_s int, mut acc Acc) !http.Response {
+	dump_req(url, body)
 	mut h := http.new_header(
 		key:   .content_type
 		value: 'application/json'
@@ -604,17 +761,17 @@ fn (c Client) stream_chat(messages []Message, tools []ToolDef, on_text TextFn, o
 // streaming callbacks add nothing. Tool calls are ignored by design: pass
 // no tools for pure-text jobs.
 pub fn (c Client) complete_once(messages []Message, timeout_s int) !string {
-	mut sb := strings.new_builder(4096)
-	sb.write_string('{"model":')
-	sb.write_string(esc(c.model))
-	sb.write_string(',"stream":false,"messages":[')
-	for i, m in messages {
-		if i > 0 {
-			sb.write_string(',')
-		}
-		sb.write_string(encode_message(m))
+	mut wm := []WireChatMsg{cap: messages.len}
+	for m in messages {
+		wm << wire_message(m)
 	}
-	sb.write_string('],"tools":[]}')
+	body := json2.encode(ChatRequest{
+		model:    c.model
+		stream:   false
+		messages: wm
+		tools:    []WireChatTool{}
+	})
+	dump_req(c.base_url.trim_string_right('/') + '/chat/completions', body)
 	mut h := http.new_header(
 		key:   .content_type
 		value: 'application/json'
@@ -627,7 +784,7 @@ pub fn (c Client) complete_once(messages []Message, timeout_s int) !string {
 		url:           c.base_url.trim_string_right('/') + '/chat/completions'
 		method:        .post
 		header:        h
-		data:          sb.str()
+		data:          body
 		read_timeout:  i64(to) * time.second
 		write_timeout: i64(60) * time.second
 	)!

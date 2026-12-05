@@ -57,3 +57,51 @@ fn test_build_compact_prompt_skips_tool_and_caps() {
 	assert !p.contains('big-output')
 	assert p.contains('...')
 }
+
+fn test_compact_never_orphans_tool_messages() {
+	// tool exchange straddling the naive cut: assistant(tool_calls) + 2
+	// tool outputs. The tail must start at the assistant, never mid-group.
+	mut hist := [llm.Message{ role: 'system', content: 'sys' }]
+	hist << llm.Message{ role: 'user', content: 'q0' }
+	hist << llm.Message{
+		role:       'assistant'
+		content:    'run two greps'
+		tool_calls: [
+			llm.ToolCall{ id: 'g1', name: 'grep', arguments: '{"pattern":"a"}' },
+			llm.ToolCall{ id: 'g2', name: 'grep', arguments: '{"pattern":"b"}' },
+		]
+	}
+	hist << llm.Message{ role: 'tool', content: 'hit-a', tool_call_id: 'g1' }
+	hist << llm.Message{ role: 'tool', content: 'hit-b', tool_call_id: 'g2' }
+	hist << llm.Message{ role: 'user', content: 'q1' }
+	hist << llm.Message{ role: 'assistant', content: 'a1' }
+	// rest len = 6, keep = 4 → naive cut lands on the first tool message.
+	out := compact_messages(hist, 'summary', 4)
+	assert out[0].role == 'system' && out[0].content == 'sys'
+	assert out[1].content == 'summary'
+	tail := out[2..]
+	assert tail.len == 5
+	assert tail[0].role == 'assistant'
+	assert tail[0].tool_calls.len == 2
+	for m in tail {
+		assert m.role != 'tool' || tail.index(m) > 0
+	}
+	// every tool output in the tail still has its assistant call in the tail
+	mut ids := map[string]bool{}
+	for m in tail {
+		if m.role == 'assistant' {
+			for tc in m.tool_calls {
+				ids[tc.id] = true
+			}
+		}
+	}
+	for m in tail {
+		if m.role == 'tool' {
+			assert m.tool_call_id in ids
+		}
+	}
+	// dropped side stays consistent with what compact_messages dropped
+	dropped := dropped_for_compact(hist, 4)
+	assert dropped.len == 1
+	assert dropped[0].content == 'q0'
+}

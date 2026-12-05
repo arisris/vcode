@@ -247,7 +247,8 @@ fn (mut app App) handle_click(x int, y int) {
 		}
 		if idx >= 0 && idx < app.drawn.len {
 			n := app.drawn[idx].runes().len
-			mut col := x - 2
+			base := if idx < app.drawn_x.len { app.drawn_x[idx] } else { 2 }
+			mut col := x - base
 			if col < 0 {
 				col = 0
 			}
@@ -263,15 +264,27 @@ fn (mut app App) handle_click(x int, y int) {
 	}
 }
 
-// toggle_tool_at flips the expanded state of the tool block whose head
-// covers drawn line idx. Returns false when idx hits no tool head.
+// toggle_tool_at flips the expanded state of the tool head covering drawn
+// line idx. Group headers (ToolHead.group) toggle the whole run via
+// App.group_open; member rows toggle their own output body. Returns false
+// when idx hits no tool head.
 // Anchors the viewport (follow=false) so the head stays on its screen row
 // and the body pushes content downward; without this, draw() re-pins to
 // the bottom and the clicked head jumps upward.
 fn (mut app App) toggle_tool_at(idx int) bool {
+	sid := if app.active >= 0 && app.active < app.sessions.len {
+		app.sessions[app.active].id
+	} else {
+		''
+	}
 	for h in app.tool_heads {
 		if idx >= h.first && idx < h.last && h.blk >= 0 && h.blk < app.transcript.len {
-			app.transcript[h.blk].open = !app.transcript[h.blk].open
+			if h.group {
+				key := '${sid}:${h.blk}'
+				app.group_open[key] = !(app.group_open[key] or { false })
+			} else {
+				app.transcript[h.blk].open = !app.transcript[h.blk].open
+			}
 			app.follow = false
 			app.sync_live_to_active()
 			return true
@@ -343,7 +356,8 @@ fn (mut app App) drag_select(x int, y int) {
 		return
 	}
 	n := app.drawn[idx].runes().len
-	mut col := x - 2
+	base := if idx < app.drawn_x.len { app.drawn_x[idx] } else { 2 }
+	mut col := x - base
 	if col < 0 {
 		col = 0
 	}

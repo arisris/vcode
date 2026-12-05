@@ -8,6 +8,13 @@ import term.ui
 
 const c_user = ui.Color{ r: 120, g: 220, b: 140 }
 
+// user-message bubble background: a deep slate, only a shade above black so
+// the block reads as structure rather than a bright panel.
+const c_user_bg = ui.Color{ r: 20, g: 22, b: 28 }
+
+// left accent bar of the user bubble (matches the reference chat panel)
+const c_user_bar = ui.Color{ r: 88, g: 132, b: 204 }
+
 const c_bright = ui.Color{ r: 230, g: 230, b: 230 }
 
 // selection highlight (inverted-ish paper)
@@ -29,8 +36,14 @@ const c_head = ui.Color{ r: 140, g: 200, b: 255 }
 // @mention path highlight inside the input box
 const c_mention = ui.Color{ r: 110, g: 220, b: 235 }
 
-// spinner frames for loading states (header tab mark + transcript status)
-const spin_frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠾', '⠦', '⠧', '⠇', '⠏']
+// markdown: inline/block code and single-asterisk emphasis
+const c_md_code = ui.Color{ r: 178, g: 205, b: 178 }
+
+const c_md_ital = ui.Color{ r: 205, g: 210, b: 225 }
+
+// spinner frames for loading states (header tab mark + transcript status;
+// opencode's SPINNER_FRAMES, braille ascending)
+const spin_frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 
 // active session tab background (inactive tabs stay unhighlighted)
 const c_tab_bg = ui.Color{ r: 55, g: 60, b: 78 }
@@ -45,17 +58,41 @@ const modal_max_w = 72
 
 struct Block {
 mut:
-	kind string // 'user' | 'assistant' | 'tool' | 'error' | 'info'
-	head string
-	body string
-	open bool // tool blocks: expanded result (default collapsed)
+	kind    string // 'user' | 'assistant' | 'tool' | 'error' | 'info'
+	head    string // tool: concise arg summary (legacy: raw `tool(args)` head)
+	body    string // tool: output text (legacy: `detail: output`)
+	open    bool   // tool blocks: expanded result (default collapsed)
+	tool    string // tool blocks: display name ('' = legacy block)
+	status  string // tool blocks: running|ok|failed|denied|cancelled|answered
+	call_id string // tool blocks: wire call id (matches tool_result to its row)
 }
 
-// ToolHead maps a tool block to its head rows in drawn-line coords.
+// ToolHead maps a tool block to its head rows in drawn-line coords. A head
+// with group=true is an activity-group header (toggles the whole run via
+// App.group_open); otherwise it toggles that block's own expanded body.
 struct ToolHead {
 	blk   int // index into transcript
 	first int // first drawn line of the head
 	last  int // one past the last drawn line of the head
+	group bool
+}
+
+// Bubble is the background extent of one user-message row: painted before
+// the text so the message reads as a padded block.
+struct Bubble {
+	x0 int // 0-based first painted column
+	w  int // painted width in cells
+	bg ui.Color
+}
+
+// MdCache memoizes a rendered markdown block keyed by its body and width.
+// The transcript is re-laid-out every frame; without this the parser would
+// rerun over every assistant reply on each spinner tick.
+struct MdCache {
+mut:
+	body  string
+	width int
+	lines []MdLine
 }
 
 struct Pending {
@@ -63,6 +100,24 @@ mut:
 	tool    string
 	detail  string
 	call_id string
+}
+
+// QuestionState is the interactive `question` tool UI (opencode parity):
+// one question at a time, options + always-available custom answer.
+struct QuestionState {
+mut:
+	call_id string
+	sid     string
+	headers []string
+	asks    []string
+	multi   []bool
+	labels  [][]string
+	descs   [][]string
+	q_idx   int    // current question
+	opt_sel int    // cursor among options + custom row (last)
+	picked  []bool // selected set for current question (len options)
+	answers [][]string
+	custom  string
 }
 
 // PermHit is a clickable approval-card button (0-based coords, same as text()).
@@ -128,21 +183,23 @@ pub mut:
 // work in parallel; App mirrors the active session for rendering/input.
 struct Session {
 pub mut:
-	id          string
-	title       string
-	untitled    bool = true
-	transcript  []Block
-	history     []llm.Message
-	model       string
-	agent       string = 'build'
-	view_top    int
-	follow      bool = true
-	busy        bool
-	streaming   string
-	status      string = 'ready'
-	pending     Pending
-	has_pending bool
-	perm_sel    int // approval-card button (0=yes, 1=always, 2=no)
+	id           string
+	title        string
+	untitled     bool = true
+	transcript   []Block
+	history      []llm.Message
+	model        string
+	agent        string = 'build'
+	view_top     int
+	follow       bool = true
+	busy         bool
+	streaming    string
+	status       string = 'ready'
+	pending      Pending
+	has_pending  bool
+	perm_sel     int // approval-card button (0=yes, 1=always, 2=no)
+	question     QuestionState
+	has_question bool
 	// just_done stamps a finished turn: '~' shows whenever the tab is
 	// active (hidden while inactive, like the cross); /clear resets it
 	just_done bool
@@ -161,25 +218,27 @@ struct TabHit {
 
 pub struct App {
 mut:
-	ctx         &ui.Context = unsafe { nil }
-	cfg         config.Config
-	ag          agent.Agent
-	evch        chan agent.UiEvent
-	replych     chan string
-	transcript  []Block
-	streaming   string
-	input       string
-	cursor      int // byte offset into input
-	view_top    int
-	follow      bool = true
-	busy        bool
-	status      string
-	spin        int
-	pending     Pending
-	has_pending bool
-	perm_sel    int // approval-card button (0=yes, 1=always, 2=no)
-	modal       Modal
-	has_modal   bool
+	ctx          &ui.Context = unsafe { nil }
+	cfg          config.Config
+	ag           agent.Agent
+	evch         chan agent.UiEvent
+	replych      chan string
+	transcript   []Block
+	streaming    string
+	input        string
+	cursor       int // byte offset into input
+	view_top     int
+	follow       bool = true
+	busy         bool
+	status       string
+	spin         int
+	pending      Pending
+	has_pending  bool
+	perm_sel     int // approval-card button (0=yes, 1=always, 2=no)
+	question     QuestionState
+	has_question bool
+	modal        Modal
+	has_modal    bool
 	// model picker items (parallel to modal.lines when tag == 'model')
 	model_items []string
 	// agent picker items (parallel to modal.lines when tag == 'agent')
@@ -195,7 +254,9 @@ mut:
 	sessions []Session
 	active   int
 	next_sid int = 2
-	tab_hits []TabHit
+	// compacting guards overlapping /compact runs (summary arrives via event)
+	compacting bool
+	tab_hits   []TabHit
 	// mouse hover position, 0-based coords (drives hover-only UI like tab ×)
 	hover_x int = -1
 	hover_y int = -1
@@ -221,10 +282,15 @@ mut:
 	git_branch string
 	// last drawn transcript rows + view (for selection mapping)
 	drawn     []string
+	drawn_x   []int // per-row text origin in 0-based cols (bubble rows inset)
 	tview_h   int
 	tview_top int
 	// tool head hitboxes (drawn-line ranges) for expand/collapse on click
 	tool_heads []ToolHead
+	// activity-group expansion, keyed 'session_id:first_block_idx' so tab
+	// switches keep each session's collapsed/expanded runs (view-only state,
+	// never persisted)
+	group_open map[string]bool
 	// approval-card button hitboxes (rebuilt every draw while pending)
 	perm_hits []PermHit
 	// toast notification (top-right overlay, auto-expires by frame)
@@ -237,6 +303,12 @@ mut:
 	open_tool   int = -1
 	open_call   string
 	comp_sel    int
+	// markdown render caches: transcript blocks by index, plus the live
+	// streaming text (re-parsed only when its source or width changes)
+	md_blocks     []MdCache
+	md_stream_src string
+	md_stream_w   int
+	md_stream_out []MdLine
 	// @mention completion (file paths, cwd-relative)
 	mention_files []MentionItem
 	mention_at    int = -1 // '@' byte pos the cache was built for

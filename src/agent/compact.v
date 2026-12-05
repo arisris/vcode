@@ -9,6 +9,23 @@ pub const compact_keep_last = 10
 // compact_threshold below this many messages /compact is a no-op.
 pub const compact_threshold = 12
 
+// compact_cut returns the index into rest (history minus the leading system
+// prompt) where the kept tail starts. The naive len-keep cut can land inside
+// a tool exchange: the tail would start with a `tool` message whose assistant
+// (tool_calls) was dropped, which providers reject as an orphan tool output
+// on the next turn. Walk the boundary back over tool messages so the tail
+// always starts at a clean turn edge (keeping a bit more is always safe).
+fn compact_cut(rest []llm.Message, keep int) int {
+	mut cut := rest.len - keep
+	for cut > 0 && cut < rest.len && rest[cut].role == 'tool' {
+		cut--
+	}
+	if cut < 0 {
+		cut = 0
+	}
+	return cut
+}
+
 // compaction_stub is the offline fallback summary: honest truncation,
 // no model call needed.
 pub fn compaction_stub(dropped int) string {
@@ -36,8 +53,14 @@ pub fn compact_messages(hist []llm.Message, summary string, keep_last int) []llm
 	if rest.len <= keep {
 		return hist.clone()
 	}
-	dropped := rest.len - keep
-	tail := rest[rest.len - keep..].clone()
+	cut := compact_cut(rest, keep)
+	if cut <= 0 {
+		// the whole non-system history is one giant tool exchange;
+		// dropping anything would orphan tool outputs, so keep all.
+		return hist.clone()
+	}
+	dropped := cut
+	tail := rest[cut..].clone()
 	sum := if summary.trim_space() == '' { compaction_stub(dropped) } else { summary.trim_space() }
 	mut out := sys.clone()
 	out << llm.Message{ role: 'system', content: sum }
@@ -81,5 +104,9 @@ pub fn dropped_for_compact(hist []llm.Message, keep_last int) []llm.Message {
 	if rest.len <= keep {
 		return []
 	}
-	return rest[..rest.len - keep].clone()
+	cut := compact_cut(rest, keep)
+	if cut <= 0 {
+		return []
+	}
+	return rest[..cut].clone()
 }
